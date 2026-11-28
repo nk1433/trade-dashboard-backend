@@ -115,7 +115,7 @@ export const computeWormPoint = (quotesMap) => {
   };
 };
 
-export const updateWormQuoteFromWs = (instrumentKey, ohlcDay, ltpcLtp) => {
+export const updateWormQuoteFromWs = (instrumentKey, ohlcDay, ltpcLtp, prevCloseVal) => {
   if (!instrumentKey) return;
   const todayIst = getIstDateStr();
   if (activeDate !== todayIst && isNseMarketOpenIst()) {
@@ -131,6 +131,7 @@ export const updateWormQuoteFromWs = (instrumentKey, ohlcDay, ltpcLtp) => {
   const high = Number(ohlcDay?.high || prev.high || ltp) || 0;
   const low = Number(ohlcDay?.low || prev.low || ltp) || 0;
   const vol = Number(ohlcDay?.vol ?? prev.vol) || 0;
+  const prevClose = Number(prevCloseVal) > 0 ? Number(prevCloseVal) : (Number(prev.prevClose) || 0);
 
   if (ltp <= 0 && vol <= 0) return;
 
@@ -140,6 +141,7 @@ export const updateWormQuoteFromWs = (instrumentKey, ohlcDay, ltpcLtp) => {
     high,
     low,
     vol,
+    ...(prevClose > 0 ? { prevClose } : {}),
     ts: Date.now(),
   };
   isDirty = true;
@@ -193,6 +195,11 @@ export const hydrateWormQuotesFromUpstox = async (force = false) => {
           const high = Number(quote.ohlc?.high) || ltp;
           const low = Number(quote.ohlc?.low) || ltp;
           const vol = Number(quote.volume) || 0;
+          const netChange = Number(quote.net_change);
+          const prevClose =
+            quote.net_change !== undefined && quote.net_change !== null && Number.isFinite(netChange) && ltp > 0
+              ? Number((ltp - netChange).toFixed(2))
+              : 0;
           if (ltp > 0) {
             hydrated[ik] = {
               ltp,
@@ -200,6 +207,7 @@ export const hydrateWormQuotesFromUpstox = async (force = false) => {
               high,
               low,
               vol,
+              ...(prevClose > 0 ? { prevClose } : {}),
               ts: Date.now(),
             };
           }

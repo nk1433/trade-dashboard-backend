@@ -112,7 +112,9 @@ export const connectWsUpstoxs = async (retryCount = 0) => {
       for (const symbol in parsed.feeds) {
         const feed = parsed.feeds[symbol];
         const ohlcDay = feed?.fullFeed?.marketFF?.marketOHLC?.ohlc?.find(x => x.interval === "1d");
-        const liveLtp = feed?.fullFeed?.marketFF?.ltpc?.ltp || ohlcDay?.close;
+        const ltpc = feed?.fullFeed?.marketFF?.ltpc;
+        const liveLtp = ltpc?.ltp || ohlcDay?.close;
+        const liveCp = ltpc?.cp;
 
         if (liveLtp > 0) {
           processLiveTickForPaperOrders(symbol, liveLtp).catch((err) => {
@@ -121,7 +123,7 @@ export const connectWsUpstoxs = async (retryCount = 0) => {
         }
 
         if (ohlcDay || liveLtp > 0) {
-          updateWormQuoteFromWs(symbol, ohlcDay, liveLtp);
+          updateWormQuoteFromWs(symbol, ohlcDay, liveLtp, liveCp);
         }
 
         if (!ohlcDay) continue;
