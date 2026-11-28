@@ -5,11 +5,10 @@ import {
     calculateAverageClose, calculate52WeekHighLow
 } from "../utils/index.js";
 import dbWrapper from '../utils/dbWrapper.js';
-import niftymidsmall400 from '../index/niftymidsmall400.json' with { type: 'json' };
-import niftylargeCap from '../index/niftylargecap.json' with { type: 'json' };
+import universe from '../index/universe.json' with { type: 'json' };
 
 export const sync52WeekStats = async () => {
-    const stocks = [...niftymidsmall400, ...niftylargeCap];
+    const stocks = universe;
 
     if (!Array.isArray(stocks) || stocks.length === 0) {
         throw new Error("Invalid or empty stocks input");
