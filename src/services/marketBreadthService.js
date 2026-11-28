@@ -3,6 +3,8 @@ import moment from "moment";
 import { calculatePctChange5Days, calculatePriceDiff5Days, calculatePctChangeNDays, calculateMovingAverageNDays, calculateMinLow5DaysMap, calculateMinVolume3DaysMap } from "../utils/index.js";
 import dbWrapper from '../utils/dbWrapper.js';
 
+const toDateStr = (d) => (d instanceof Date ? d.toISOString().split("T")[0] : String(d).split("T")[0]);
+
 export const sync52WeekMarketBreadth = async (fullSync = false) => {
     const stocks = await dbWrapper.getUniverse();
 
@@ -30,24 +32,51 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
 
     try {
         const latestRecords = await dbWrapper.getAllMarketBreadth();
-        const latestSyncedDateStr = latestRecords.length > 0 ? latestRecords[0].date : null;
-
+        const isFullSync = fullSync === true || fullSync === 'true';
         const todayStr = moment().format("YYYY-MM-DD");
+        const existingDates = new Set(latestRecords.map(r => toDateStr(r.date)));
+
         let processingStartDate;
 
-        if (latestSyncedDateStr && (fullSync !== true && fullSync !== 'true')) {
-            const latestSyncedDate = moment(latestSyncedDateStr);
-            // If the last synced date is today (e.g. partial sync earlier), re-sync today.
-            // Otherwise, start from the next day.
-            if (latestSyncedDate.isSame(moment(todayStr), 'day')) {
-                processingStartDate = todayStr;
-            } else {
-                processingStartDate = latestSyncedDate.add(1, "days").format("YYYY-MM-DD");
+        if (latestRecords.length > 0 && !isFullSync) {
+            const lookbackFloor = moment().subtract(30, "days").format("YYYY-MM-DD");
+            const latestPastRecord = latestRecords.find(r => toDateStr(r.date) < todayStr);
+            const candidateFromHistory = latestPastRecord
+                ? moment(toDateStr(latestPastRecord.date)).add(1, "days").format("YYYY-MM-DD")
+                : moment().subtract(2, "years").format("YYYY-MM-DD");
+            const probeStart = candidateFromHistory < lookbackFloor ? candidateFromHistory : lookbackFloor;
+
+            // Discover actual NSE trading dates since probeStart so an intraday record for today
+            // never masks missed historical trading days.
+            let probedDates = null;
+            for (const probeStock of stocks.slice(0, 5)) {
+                try {
+                    const keyEnc = encodeURIComponent(probeStock.instrument_key);
+                    const probeUrl = `https://api.upstox.com/v3/historical-candle/${keyEnc}/days/1/${todayStr}/${probeStart}`;
+                    const probeRes = await axios.get(probeUrl, { headers: { Accept: "application/json" } });
+                    const probeCandles = probeRes?.data?.data?.candles || [];
+                    if (probeCandles.length > 0) {
+                        probedDates = probeCandles.map(c => c[0].split("T")[0]).sort();
+                        break;
+                    }
+                } catch {
+                    // Try next probe stock
+                }
             }
 
-            if (moment(processingStartDate).isAfter(todayStr)) {
-                console.log("Market breadth already up-to-date.");
-                return { message: "Market breadth already up-to-date." };
+            if (probedDates) {
+                const datesToSync = probedDates.filter(d => d === todayStr || !existingDates.has(d));
+                if (datesToSync.length === 0) {
+                    console.log("Market breadth already up-to-date.");
+                    return { message: "Market breadth already up-to-date." };
+                }
+                processingStartDate = datesToSync[0];
+            } else {
+                processingStartDate = candidateFromHistory < lookbackFloor ? candidateFromHistory : lookbackFloor;
+                if (moment(processingStartDate).isAfter(todayStr)) {
+                    console.log("Market breadth already up-to-date.");
+                    return { message: "Market breadth already up-to-date." };
+                }
             }
         } else {
             processingStartDate = moment().subtract(2, "years").format("YYYY-MM-DD");
@@ -57,7 +86,7 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
         const fetchStartDate = moment(processingStartDate).subtract(200, "days").format("YYYY-MM-DD");
 
         const endDate = todayStr;
-        const batchSize = 3;
+        const batchSize = 5;
         const totalBatches = Math.ceil(stocks.length / batchSize);
 
         for (let batchIndex = 0; batchIndex < totalBatches; batchIndex++) {
@@ -72,7 +101,16 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
                     let response;
 
                     try {
-                        response = await axios.get(url, { headers });
+                        try {
+                            response = await axios.get(url, { headers });
+                        } catch (err) {
+                            if (err.response?.status === 429) {
+                                await new Promise(resolve => setTimeout(resolve, 2000));
+                                response = await axios.get(url, { headers });
+                            } else {
+                                throw err;
+                            }
+                        }
                     } catch (error) {
                         if (error.response && error.response.status === 400) {
                             console.warn(`400 Error for ${instrument.tradingsymbol}. Attempting to fetch new instrument key...`);
@@ -139,6 +177,7 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
                     for (const candle of candles) {
                         const date = candle[0].split("T")[0];
                         if (date < processingStartDate) continue;
+                        if (!isFullSync && date !== todayStr && existingDates.has(date)) continue;
                         const open = candle[1];
                         const high = candle[2];
                         const low = candle[3];
@@ -311,7 +350,7 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
                 }
             }));
 
-            await new Promise(resolve => setTimeout(resolve, 3500));
+            await new Promise(resolve => setTimeout(resolve, 1000));
         }
 
         // Prepare data with new derived columns
@@ -365,7 +404,7 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
         // Note: sortedHistory might already contain today if we are re-running. 
         // Ideally we filter sortedHistory to exclude dates present in newEntries to avoid duplication in lookback.
         const newDates = new Set(newEntries.map(e => e.date));
-        const cleanHistory = sortedHistory.filter(h => !newDates.has(h.date));
+        const cleanHistory = sortedHistory.filter(h => !newDates.has(toDateStr(h.date)));
 
         const contextArray = [...cleanHistory, ...newEntries];
 
@@ -726,7 +765,7 @@ export const syncIntradayMarketBreadth = async () => {
 
     const latestRecords = await dbWrapper.getAllMarketBreadth();
     const sortedHistory = [...latestRecords]
-        .filter(r => r.date !== todayStr)
+        .filter(r => toDateStr(r.date) !== todayStr)
         .sort((a, b) => new Date(a.date) - new Date(b.date));
 
     const getRollingSum = (arr, param, days) => {
