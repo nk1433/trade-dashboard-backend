@@ -1,13 +1,23 @@
 import express from 'express';
 import axios from 'axios';
 import verifyToken from "../middleware/authMiddleware.js";
+import { SANDBOX_BASE, getValidSandboxToken } from "../utils/sandboxTokenHelper.js";
 
 const router = express.Router();
 
 // ── Shared helpers ─────────────────────────────────────────────────────────────
 
 const LIVE_BASE = 'https://api-hft.upstox.com';
-const SANDBOX_BASE = 'https://api-sandbox.upstox.com';
+
+const requireSandboxToken = async (req, res) => {
+    const userId = req.user?.id || req.user?.userId;
+    const { token, error, status } = await getValidSandboxToken(userId);
+    if (!token) {
+        res.status(status).json({ error });
+        return null;
+    }
+    return token;
+};
 
 const upstoxHeaders = (token) => ({
     Authorization: token.startsWith('Bearer ') ? token : `Bearer ${token}`,
@@ -110,15 +120,12 @@ router.put('/modify-order', verifyToken, async (req, res) => {
 });
 
 // ── SANDBOX: Place Order v3 ───────────────────────────────────────────────────
-// Uses server-side UPSTOX_SANDBOX_ACCESS_TOKEN — no user token required.
-// Hits sandbox.upstox.com which executes paper trades without real money.
+// Resolves token from DB (Settings → Sandbox) with fallback to .env.
 
 router.post('/sandbox/place-order', verifyToken, async (req, res) => {
     try {
-        const sandboxToken = process.env.UPSTOX_SANDBOX_ACCESS_TOKEN;
-        if (!sandboxToken) {
-            return res.status(500).json({ error: 'UPSTOX_SANDBOX_ACCESS_TOKEN not configured on server' });
-        }
+        const sandboxToken = await requireSandboxToken(req, res);
+        if (!sandboxToken) return;
 
         const orderPayload = req.body;
 
@@ -167,10 +174,8 @@ router.post('/sandbox/place-order', verifyToken, async (req, res) => {
 
 router.put('/sandbox/modify-order', verifyToken, async (req, res) => {
     try {
-        const sandboxToken = process.env.UPSTOX_SANDBOX_ACCESS_TOKEN;
-        if (!sandboxToken) {
-            return res.status(500).json({ error: 'UPSTOX_SANDBOX_ACCESS_TOKEN not configured on server' });
-        }
+        const sandboxToken = await requireSandboxToken(req, res);
+        if (!sandboxToken) return;
 
         const { order_id, ...modifyPayload } = req.body;
 
@@ -210,10 +215,8 @@ router.put('/sandbox/modify-order', verifyToken, async (req, res) => {
 
 router.get('/sandbox/order-book', verifyToken, async (req, res) => {
     try {
-        const sandboxToken = process.env.UPSTOX_SANDBOX_ACCESS_TOKEN;
-        if (!sandboxToken) {
-            return res.status(500).json({ error: 'UPSTOX_SANDBOX_ACCESS_TOKEN not configured on server' });
-        }
+        const sandboxToken = await requireSandboxToken(req, res);
+        if (!sandboxToken) return;
 
         const response = await axios.get(
             `${SANDBOX_BASE}/v2/order/retrieve-all`,
@@ -231,10 +234,8 @@ router.get('/sandbox/order-book', verifyToken, async (req, res) => {
 
 router.delete('/sandbox/cancel-order', verifyToken, async (req, res) => {
     try {
-        const sandboxToken = process.env.UPSTOX_SANDBOX_ACCESS_TOKEN;
-        if (!sandboxToken) {
-            return res.status(500).json({ error: 'UPSTOX_SANDBOX_ACCESS_TOKEN not configured on server' });
-        }
+        const sandboxToken = await requireSandboxToken(req, res);
+        if (!sandboxToken) return;
 
         const { order_id } = req.query;
 

@@ -12,6 +12,7 @@ const paperPortfolioSchema = new mongoose.Schema({
     },
     holdings: [{
         symbol: String,
+        instrument_token: String,
         quantity: Number,
         avgPrice: Number,
         invested: Number,

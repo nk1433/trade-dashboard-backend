@@ -7,6 +7,7 @@ import niftymidsmall400 from "../index/niftymidsmall400.json" with { type: 'json
 import { calculatePctChange5Days } from "../utils/index.js";
 import dbWrapper from '../utils/dbWrapper.js';
 import { sync52WeekMarketBreadth, syncIntradayMarketBreadth } from "../services/marketBreadthService.js";
+import { getWormSnapshotData } from "../services/wormService.js";
 import verifyToken from "../middleware/authMiddleware.js";
 
 const router = express.Router();
@@ -242,6 +243,17 @@ router.delete('/market-breadth/sa-insights/:date', verifyToken, async (req, res)
   } catch (error) {
     console.error("Failed to delete SA insight:", error);
     res.status(500).json({ error: "Failed to delete SA insight" });
+  }
+});
+
+router.get('/api/worm', verifyToken, async (req, res) => {
+  try {
+    const refresh = req.query.refresh === 'true';
+    const data = await getWormSnapshotData({ refresh });
+    res.json({ status: 'success', data });
+  } catch (error) {
+    console.error('Failed to fetch Worm snapshot:', error);
+    res.status(500).json({ status: 'error', error: 'Failed to retrieve Worm snapshot' });
   }
 });
 

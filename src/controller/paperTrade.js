@@ -1,93 +1,42 @@
 import dbWrapper from '../utils/dbWrapper.js';
 import axios from 'axios';
-
-// ── Sandbox helper ────────────────────────────────────────────────────────────
-const SANDBOX_BASE = 'https://api-sandbox.upstox.com';
-
-const sandboxHeaders = () => {
-    const token = process.env.UPSTOX_SANDBOX_ACCESS_TOKEN;
-    return {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-    };
-};
-
-/**
- * Places an order in the Upstox sandbox environment.
- * Awaits response and logs details for debugging/verification.
- */
-const mirrorToSandbox = async (orderPayload) => {
-    const sandboxToken = process.env.UPSTOX_SANDBOX_ACCESS_TOKEN;
-    if (!sandboxToken) {
-        console.error("[PaperTrade Sandbox] Placement aborted: UPSTOX_SANDBOX_ACCESS_TOKEN is missing in process.env");
-        throw new Error("UPSTOX_SANDBOX_ACCESS_TOKEN is not configured on the server. Please check your backend .env file.");
-    }
-    if (!orderPayload.instrument_token) {
-        console.error("[PaperTrade Sandbox] Placement aborted: Missing instrument_token in payload");
-        throw new Error("Unable to place sandbox order: Missing instrument_token.");
-    }
-
-    const body = {
-        quantity: Number(orderPayload.quantity),
-        product: orderPayload.product || 'D',
-        validity: orderPayload.validity || 'DAY',
-        price: Number(orderPayload.price) ?? 0,
-        tag: orderPayload.tag || 'paper-trade',
-        instrument_token: orderPayload.instrument_token,
-        order_type: orderPayload.order_type || 'MARKET',
-        transaction_type: orderPayload.transaction_type,
-        disclosed_quantity: Number(orderPayload.disclosed_quantity) ?? 0,
-        trigger_price: Number(orderPayload.trigger_price) ?? 0,
-        is_amo: orderPayload.is_amo ?? false,
-        slice: orderPayload.slice ?? false,
-    };
-
-    // If order type is MARKET, price must be 0
-    if (body.order_type === 'MARKET') {
-        body.price = 0;
-    }
-
-    // Upstox requires trigger_price for stop loss (SL, SL-M) orders. For limit/market, trigger_price should be 0.
-    if (body.order_type !== 'SL' && body.order_type !== 'SL-M') {
-        body.trigger_price = 0;
-    }
-
-    const url = `${SANDBOX_BASE}/v3/order/place`;
-
-    console.log(`[PaperTrade Sandbox] Sending POST request to: ${url}`);
-    console.log(`[PaperTrade Sandbox] Payload:`, JSON.stringify(body, null, 2));
-    console.log(`[PaperTrade Sandbox] Auth Token Prefix: ${sandboxToken.substring(0, 15)}...`);
-
-    try {
-        const resp = await axios.post(url, body, { headers: sandboxHeaders() });
-        console.log(`[PaperTrade Sandbox] Order Placed Successfully!`);
-        console.log(`[PaperTrade Sandbox] Response Data:`, JSON.stringify(resp.data, null, 2));
-        return resp.data;
-    } catch (err) {
-        console.error(`[PaperTrade Sandbox] Request failed!`);
-        if (err.response) {
-            console.error(`[PaperTrade Sandbox] HTTP Status: ${err.response.status}`);
-            console.error(`[PaperTrade Sandbox] Error Data:`, JSON.stringify(err.response.data, null, 2));
-        } else {
-            console.error(`[PaperTrade Sandbox] Error Message: ${err.message}`);
-        }
-        throw err;
-    }
-};
+import { SANDBOX_BASE, sandboxHeaders, getValidSandboxToken } from '../utils/sandboxTokenHelper.js';
+import {
+    placeSandboxOrder,
+    placeAccompanyingSandboxSL,
+    determineTriggerCondition,
+    applyTradeToPortfolio,
+    loadOrCreatePortfolio,
+    evaluatePaperOrdersForUser,
+    invalidatePaperMatcherCache,
+} from '../services/paperExecutionService.js';
 
 export const placeOrder = async (req, res) => {
     try {
         const {
             userId, symbol, quantity, price, type, sl, slPrice,
             riskAmount, riskPercentage, slStrategy, slPercentage,
-            // Upstox sandbox fields (optional)
             instrument_token, product, validity, order_type, disclosed_quantity,
-            trigger_price, is_amo, slice, tag,
+            trigger_price, is_amo, slice, tag, currentLtp,
         } = req.body;
 
-        if (!userId || !symbol || !quantity || !price || !type) {
+        if (!userId || !symbol || !quantity || !type) {
             return res.status(400).json({ status: 'error', error: 'Missing required fields' });
+        }
+
+        const normalizedOrderType = String(order_type || 'MARKET').toUpperCase();
+        const effectiveSl = Number(slPrice || sl || 0);
+        const effectivePrice = Number(price) || 0;
+        const effectiveTriggerPrice = Number(trigger_price) || 0;
+
+        if (normalizedOrderType === 'MARKET' && !(effectivePrice > 0)) {
+            return res.status(400).json({ status: 'error', error: 'Missing execution price for MARKET order' });
+        }
+        if (normalizedOrderType === 'LIMIT' && !(effectivePrice > 0)) {
+            return res.status(400).json({ status: 'error', error: 'Valid limit price is required for LIMIT orders' });
+        }
+        if ((normalizedOrderType === 'SL' || normalizedOrderType === 'SL-M') && !(effectiveTriggerPrice > 0)) {
+            return res.status(400).json({ status: 'error', error: 'Valid trigger price is required for SL orders' });
         }
 
         // 1. Resolve Instrument Key / Token
@@ -106,29 +55,49 @@ export const placeOrder = async (req, res) => {
             });
         }
 
-        // 2. Perform Sandbox Placement synchronously (blocking)
+        // 2. Validate portfolio capacity before mirroring to Sandbox
+        const portfolio = await loadOrCreatePortfolio(userId);
+        const validationPrice = normalizedOrderType === 'SL-M' ? effectiveTriggerPrice : effectivePrice;
+        const qtyNum = Number(quantity);
+
+        if (type === 'BUY' && portfolio.capital < qtyNum * validationPrice) {
+            return res.status(400).json({ status: 'error', error: 'Insufficient funds' });
+        }
+        if (type === 'SELL') {
+            const existingHolding = (portfolio.holdings || []).find(h => h.symbol === symbol);
+            if (!existingHolding) {
+                return res.status(400).json({ status: 'error', error: 'Holding not found for this symbol' });
+            }
+            if (existingHolding.quantity < qtyNum) {
+                return res.status(400).json({
+                    status: 'error',
+                    error: `Insufficient quantity. You have ${existingHolding.quantity}, trying to sell ${qtyNum}`
+                });
+            }
+        }
+
+        // 3. Mirror Entry Order to Upstox Sandbox synchronously
+        const authUserId = req.user?.id || req.user?.userId || userId;
         let sandboxResult = null;
         try {
-            sandboxResult = await mirrorToSandbox({
+            sandboxResult = await placeSandboxOrder({
                 instrument_token: resolvedInstrumentToken,
-                quantity,
+                quantity: qtyNum,
                 product,
                 validity,
-                price,
+                price: normalizedOrderType === 'SL' && !(effectivePrice > 0) ? effectiveTriggerPrice : effectivePrice,
                 tag,
-                order_type,
-                transaction_type: type, // BUY / SELL
+                order_type: normalizedOrderType,
+                transaction_type: type,
                 disclosed_quantity,
-                trigger_price: trigger_price || slPrice || sl || 0,
+                trigger_price: effectiveTriggerPrice,
                 is_amo,
                 slice,
-            });
+            }, authUserId);
         } catch (sandboxError) {
             console.error('[PaperTrade Sandbox] Place order failed:', sandboxError.response?.data || sandboxError.message);
-            const status = sandboxError.response?.status || 400;
+            const status = sandboxError.response?.status || sandboxError.statusCode || 400;
             const apiError = sandboxError.response?.data || { error: sandboxError.message };
-
-            // Check for standard structure: { errors: [{ message, errorCode }] }
             const errorMsg = apiError.errors?.[0]?.message || apiError.message || JSON.stringify(apiError);
             return res.status(status).json({
                 status: 'error',
@@ -136,127 +105,96 @@ export const placeOrder = async (req, res) => {
             });
         }
 
-        // 3. Find or create portfolio
-        let portfolio = await dbWrapper.getPaperPortfolio(userId);
-        if (!portfolio) {
-            portfolio = { userId, capital: 1000000, holdings: [] };
-        } else {
-            if (portfolio.toJSON) portfolio = portfolio.toJSON();
-            else if (portfolio.toObject) portfolio = portfolio.toObject();
+        const sandboxOrderIds = sandboxResult?.data?.order_ids || [];
+
+        // 4. For LIMIT / SL / SL-M orders, save as PENDING until live LTP reaches trigger/limit price
+        if (normalizedOrderType !== 'MARKET') {
+            const triggerCondition = determineTriggerCondition({
+                type,
+                orderType: normalizedOrderType,
+                price: validationPrice,
+                currentLtp,
+            });
+
+            const pendingTrade = await dbWrapper.savePaperTrade({
+                userId,
+                symbol,
+                instrument_token: resolvedInstrumentToken,
+                quantity: qtyNum,
+                price: normalizedOrderType === 'SL' && !(effectivePrice > 0) ? effectiveTriggerPrice : validationPrice,
+                triggerPrice: effectiveTriggerPrice,
+                orderType: normalizedOrderType,
+                triggerCondition,
+                type,
+                slPrice: effectiveSl,
+                riskAmount: riskAmount || 0,
+                riskPercentage: riskPercentage || 0,
+                slStrategy: slStrategy || '',
+                slPercentage: slPercentage || 0,
+                sandboxOrderIds,
+                slSandboxOrderIds: [],
+                status: 'PENDING',
+                timestamp: new Date(),
+            });
+
+            invalidatePaperMatcherCache();
+            return res.status(200).json({
+                status: 'success',
+                data: { trade: pendingTrade, portfolio, pending: true }
+            });
         }
 
-        const totalCost = quantity * price;
+        // 5. MARKET orders execute immediately into PaperPortfolio + arm accompanying Sandbox SL
+        applyTradeToPortfolio(portfolio, {
+            symbol,
+            instrument_token: resolvedInstrumentToken,
+            quantity: qtyNum,
+            price: effectivePrice,
+            type,
+            sl: effectiveSl,
+        });
 
-        if (type === 'BUY') {
-            if (portfolio.capital < totalCost) {
-                return res.status(400).json({ status: 'error', error: 'Insufficient funds' });
-            }
-
-            // Deduct capital
-            portfolio.capital -= totalCost;
-
-            // Update holdings
-            if (!portfolio.holdings) portfolio.holdings = [];
-
-            const existingHoldingIndex = portfolio.holdings.findIndex(h => h.symbol === symbol);
-
-            if (existingHoldingIndex !== -1) {
-                const existingHolding = portfolio.holdings[existingHoldingIndex];
-                const totalQuantity = existingHolding.quantity + quantity;
-                const totalInvested = (existingHolding.quantity * existingHolding.avgPrice) + totalCost;
-
-                // Update the holding in the array
-                portfolio.holdings[existingHoldingIndex] = {
-                    ...existingHolding,
-                    quantity: totalQuantity,
-                    avgPrice: totalInvested / totalQuantity,
-                    invested: totalInvested,
-                    ltp: price,
-                    sl: sl || existingHolding.sl // Update SL if provided, else keep existing
-                };
-            } else {
-                portfolio.holdings.push({
-                    symbol,
-                    quantity,
-                    avgPrice: price,
-                    invested: totalCost,
-                    ltp: price,
-                    currentValue: totalCost,
-                    pnl: 0,
-                    pnlPercentage: 0,
-                    sl: sl || 0 // Save SL
-                });
-            }
-        } else if (type === 'SELL') {
-            if (!portfolio.holdings) portfolio.holdings = [];
-            const existingHoldingIndex = portfolio.holdings.findIndex(h => h.symbol === symbol);
-
-            if (existingHoldingIndex === -1) {
-                return res.status(400).json({ status: 'error', error: 'Holding not found for this symbol' });
-            }
-
-            const existingHolding = portfolio.holdings[existingHoldingIndex];
-
-            if (existingHolding.quantity < quantity) {
-                return res.status(400).json({ status: 'error', error: `Insufficient quantity. You have ${existingHolding.quantity}, trying to sell ${quantity}` });
-            }
-
-            // Calculate details
-            const saleValue = quantity * price;
-            const avgBuyPrice = existingHolding.avgPrice;
-            const realizedPnL = (price - avgBuyPrice) * quantity;
-
-            // Update Capital (Principle + Profit/Loss)
-            portfolio.capital += saleValue;
-
-            // Update Holding
-            const remainingQuantity = existingHolding.quantity - quantity;
-
-            if (remainingQuantity === 0) {
-                // Remove holding if sold out
-                portfolio.holdings.splice(existingHoldingIndex, 1);
-            } else {
-                // Update existing holding
-                portfolio.holdings[existingHoldingIndex] = {
-                    ...existingHolding,
-                    quantity: remainingQuantity,
-                    invested: remainingQuantity * avgBuyPrice,
-                    ltp: price,
-                    currentValue: remainingQuantity * price,
-                };
-            }
-        }
-
-        // Save Portfolio via wrapper
         await dbWrapper.upsertPaperPortfolio(userId, {
             capital: portfolio.capital,
             holdings: portfolio.holdings
         });
 
-        // Save Trade Record via wrapper
-        const tradeData = {
+        const slSandboxOrderIds = await placeAccompanyingSandboxSL({
+            type,
+            symbol,
+            instrument_token: resolvedInstrumentToken,
+            quantity: qtyNum,
+            slPrice: effectiveSl,
+        }, authUserId);
+
+        const trade = await dbWrapper.savePaperTrade({
             userId,
             symbol,
-            quantity,
-            price,
+            instrument_token: resolvedInstrumentToken,
+            quantity: qtyNum,
+            price: effectivePrice,
+            triggerPrice: 0,
+            orderType: 'MARKET',
+            triggerCondition: '',
             type,
-            slPrice: slPrice || 0,
+            slPrice: effectiveSl,
             riskAmount: riskAmount || 0,
             riskPercentage: riskPercentage || 0,
             slStrategy: slStrategy || '',
             slPercentage: slPercentage || 0,
-            instrument_token: resolvedInstrumentToken || null,
-            sandboxOrderIds: sandboxResult?.data?.order_ids || null,
+            sandboxOrderIds,
+            slSandboxOrderIds,
             status: 'EXECUTED',
+            executedAt: new Date(),
             timestamp: new Date()
-        };
-        const trade = await dbWrapper.savePaperTrade(tradeData);
+        });
 
-        res.status(200).json({ status: 'success', data: { trade, portfolio } });
+        invalidatePaperMatcherCache();
+        res.status(200).json({ status: 'success', data: { trade, portfolio, pending: false } });
 
     } catch (error) {
         console.error('Error placing paper order:', error);
-        res.status(500).json({ status: 'error', error: error.message });
+        res.status(error.statusCode || 500).json({ status: 'error', error: error.message });
     }
 };
 
@@ -371,30 +309,31 @@ export const updateHolding = async (req, res) => {
         }
 
         // ── Modify Sandbox Stop-Loss Order if configured ─────────────────────
-        const sandboxToken = process.env.UPSTOX_SANDBOX_ACCESS_TOKEN;
+        const authUserId = req.user?.id || req.user?.userId || userId;
+        const { token: sandboxToken } = await getValidSandboxToken(authUserId);
         if (sandboxToken && sl !== undefined) {
             try {
                 // 1. Get sandbox order book
                 const orderBookResp = await axios.get(
                     `${SANDBOX_BASE}/v2/order/retrieve-all`,
-                    { headers: sandboxHeaders() }
+                    { headers: sandboxHeaders(sandboxToken) }
                 );
 
                 const orders = orderBookResp.data?.data || [];
                 // 2. Find active stop loss order for this symbol
-                const activeSLOrder = orders.find(o => 
+                const activeSLOrder = orders.find(o =>
                     o.trading_symbol === symbol &&
                     o.transaction_type === 'SELL' &&
                     (o.order_type === 'SL' || o.order_type === 'SL-M') &&
-                    !(o.status?.toLowerCase() === 'complete' || 
-                      o.status?.toLowerCase() === 'filled' || 
-                      o.status?.toLowerCase() === 'rejected' || 
-                      o.status?.toLowerCase() === 'cancelled')
+                    !(o.status?.toLowerCase() === 'complete' ||
+                        o.status?.toLowerCase() === 'filled' ||
+                        o.status?.toLowerCase() === 'rejected' ||
+                        o.status?.toLowerCase() === 'cancelled')
                 );
 
                 if (activeSLOrder) {
                     console.log(`[PaperTrade Sandbox] Found active stop loss order ${activeSLOrder.order_id} for ${symbol}. Modifying to breakeven price: ${sl}`);
-                    
+
                     const modifyBody = {
                         order_id: activeSLOrder.order_id,
                         quantity: activeSLOrder.quantity,
@@ -408,11 +347,26 @@ export const updateHolding = async (req, res) => {
                     const modifyResp = await axios.put(
                         `${SANDBOX_BASE}/v3/order/modify`,
                         modifyBody,
-                        { headers: sandboxHeaders() }
+                        { headers: sandboxHeaders(sandboxToken) }
                     );
                     console.log(`[PaperTrade Sandbox] SL order modified successfully:`, modifyResp.data);
                 } else {
-                    console.log(`[PaperTrade Sandbox] No active stop-loss order found for ${symbol} to modify.`);
+                    console.log(`[PaperTrade Sandbox] No active stop-loss order found for ${symbol} — placing new SL order.`);
+                    const holding = portfolio.holdings[holdingIndex];
+                    let instrumentToken = holding.instrument_token;
+                    if (!instrumentToken) {
+                        const inst = await dbWrapper.getInstrumentBySymbol(symbol);
+                        instrumentToken = inst?.instrument_key || null;
+                    }
+                    if (instrumentToken && Number(sl) > 0) {
+                        await placeAccompanyingSandboxSL({
+                            type: 'BUY',
+                            symbol,
+                            instrument_token: instrumentToken,
+                            quantity: holding.quantity,
+                            slPrice: Number(sl),
+                        }, authUserId);
+                    }
                 }
             } catch (sandboxError) {
                 console.error(`[PaperTrade Sandbox] Failed to modify SL order on sandbox:`, sandboxError.response?.data || sandboxError.message);
@@ -424,6 +378,7 @@ export const updateHolding = async (req, res) => {
             capital: portfolio.capital,
             holdings: portfolio.holdings
         });
+        invalidatePaperMatcherCache();
 
         res.status(200).json({ status: 'success', data: portfolio });
 
@@ -436,9 +391,10 @@ export const updateHolding = async (req, res) => {
 // ── Modify Order (sandbox only) ───────────────────────────────────────────────
 export const modifyOrder = async (req, res) => {
     try {
-        const sandboxToken = process.env.UPSTOX_SANDBOX_ACCESS_TOKEN;
+        const authUserId = req.user?.id || req.user?.userId;
+        const { token: sandboxToken, error: tokenError, status: tokenStatus } = await getValidSandboxToken(authUserId);
         if (!sandboxToken) {
-            return res.status(500).json({ status: 'error', error: 'UPSTOX_SANDBOX_ACCESS_TOKEN not configured' });
+            return res.status(tokenStatus).json({ status: 'error', error: tokenError });
         }
 
         const { order_id, quantity, order_type, validity, price, trigger_price, disclosed_quantity } = req.body;
@@ -460,7 +416,7 @@ export const modifyOrder = async (req, res) => {
         const resp = await axios.put(
             `${SANDBOX_BASE}/v3/order/modify`,
             body,
-            { headers: sandboxHeaders() }
+            { headers: sandboxHeaders(sandboxToken) }
         );
 
         console.log('[PaperTrade Sandbox] Order modified:', order_id, resp.data);
@@ -473,10 +429,123 @@ export const modifyOrder = async (req, res) => {
     }
 };
 
+export const cancelPendingOrder = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const trade = await dbWrapper.getPaperTradeById(id);
+        if (!trade) {
+            return res.status(404).json({ status: 'error', error: 'Order not found' });
+        }
+        if (trade.status !== 'PENDING') {
+            return res.status(400).json({ status: 'error', error: `Cannot cancel order in ${trade.status} state` });
+        }
+
+        const authUserId = req.user?.id || req.user?.userId || trade.userId;
+        const { token: sandboxToken } = await getValidSandboxToken(authUserId);
+        if (sandboxToken && Array.isArray(trade.sandboxOrderIds)) {
+            for (const orderId of trade.sandboxOrderIds) {
+                try {
+                    await axios.delete(`${SANDBOX_BASE}/v3/order/cancel?order_id=${orderId}`, {
+                        headers: sandboxHeaders(sandboxToken),
+                    });
+                } catch (err) {
+                    console.warn(`[PaperTrade Sandbox] Cancel ${orderId} warning:`, err.response?.data || err.message);
+                }
+            }
+        }
+
+        const updated = await dbWrapper.updatePaperTrade(id, { status: 'CANCELLED' });
+        invalidatePaperMatcherCache();
+        res.status(200).json({ status: 'success', data: updated });
+    } catch (error) {
+        console.error('Error cancelling pending order:', error);
+        res.status(500).json({ status: 'error', error: error.message });
+    }
+};
+
+export const modifyPendingOrder = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { quantity, price, trigger_price, slPrice, currentLtp } = req.body;
+
+        const trade = await dbWrapper.getPaperTradeById(id);
+        if (!trade) {
+            return res.status(404).json({ status: 'error', error: 'Order not found' });
+        }
+        if (trade.status !== 'PENDING') {
+            return res.status(400).json({ status: 'error', error: `Cannot modify order in ${trade.status} state` });
+        }
+
+        const nextQty = quantity !== undefined ? Number(quantity) : Number(trade.quantity);
+        const nextPrice = price !== undefined ? Number(price) : Number(trade.price);
+        const nextTrigger = trigger_price !== undefined ? Number(trigger_price) : Number(trade.triggerPrice || 0);
+        const nextSl = slPrice !== undefined ? Number(slPrice) : Number(trade.slPrice || 0);
+
+        const authUserId = req.user?.id || req.user?.userId || trade.userId;
+        const { token: sandboxToken } = await getValidSandboxToken(authUserId);
+        if (sandboxToken && Array.isArray(trade.sandboxOrderIds)) {
+            for (const orderId of trade.sandboxOrderIds) {
+                try {
+                    await axios.put(`${SANDBOX_BASE}/v3/order/modify`, {
+                        order_id: orderId,
+                        quantity: nextQty,
+                        order_type: trade.orderType || 'LIMIT',
+                        validity: 'DAY',
+                        price: trade.orderType === 'SL-M' ? 0 : nextPrice,
+                        trigger_price: (trade.orderType === 'SL' || trade.orderType === 'SL-M') ? nextTrigger : 0,
+                        disclosed_quantity: 0,
+                    }, { headers: sandboxHeaders(sandboxToken) });
+                } catch (err) {
+                    console.warn(`[PaperTrade Sandbox] Modify ${orderId} warning:`, err.response?.data || err.message);
+                }
+            }
+        }
+
+        const updates = {
+            quantity: nextQty,
+            price: nextPrice,
+            triggerPrice: nextTrigger,
+            slPrice: nextSl,
+        };
+        if (currentLtp !== undefined) {
+            updates.triggerCondition = determineTriggerCondition({
+                type: trade.type,
+                orderType: trade.orderType,
+                price: trade.orderType === 'SL-M' ? nextTrigger : nextPrice,
+                currentLtp,
+            });
+        }
+
+        const updated = await dbWrapper.updatePaperTrade(id, updates);
+        invalidatePaperMatcherCache();
+        res.status(200).json({ status: 'success', data: updated });
+    } catch (error) {
+        console.error('Error modifying pending order:', error);
+        res.status(500).json({ status: 'error', error: error.message });
+    }
+};
+
+export const evaluatePendingOrders = async (req, res) => {
+    try {
+        const userId = req.user?.id || req.user?.userId || req.body?.userId;
+        if (!userId) {
+            return res.status(400).json({ status: 'error', error: 'Missing userId' });
+        }
+        const result = await evaluatePaperOrdersForUser(userId, req.body?.prices || {});
+        res.status(200).json({ status: 'success', data: result });
+    } catch (error) {
+        console.error('Error evaluating pending paper orders:', error);
+        res.status(500).json({ status: 'error', error: error.message });
+    }
+};
+
 export default {
     placeOrder,
     getPortfolio,
     getTrades,
     updateHolding,
     modifyOrder,
+    cancelPendingOrder,
+    modifyPendingOrder,
+    evaluatePendingOrders,
 };

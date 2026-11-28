@@ -5,6 +5,7 @@ import { connectWsUpstoxs } from "../ws/index.js";
 import { intiateAccessTokenReq } from "../ws/utils.js";
 import dbWrapper from "../utils/dbWrapper.js";
 import verifyToken from "../middleware/authMiddleware.js";
+import { parseSandboxToken, resolveSandboxToken, maskToken } from "../utils/sandboxTokenHelper.js";
 
 const upstoxs = express.Router();
 
@@ -206,6 +207,88 @@ upstoxs.post("/upstoxs/notifier", async (req, res) => {
   // connectWsUpstoxs(access_token);
 
   res.status(200).json({ success: true, message: "Access token received" });
+});
+
+upstoxs.get("/upstoxs/sandbox-token", verifyToken, async (req, res) => {
+  try {
+    const userId = req.user.id || req.user.userId;
+    const resolved = await resolveSandboxToken(userId);
+    res.status(200).json({
+      success: true,
+      data: {
+        configured: resolved.configured,
+        source: resolved.source,
+        isExpired: resolved.isExpired,
+        issuedAt: resolved.issuedAt,
+        expiresAt: resolved.expiresAt,
+        upstoxUserId: resolved.upstoxUserId,
+        maskedToken: resolved.maskedToken,
+      },
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+upstoxs.put("/upstoxs/sandbox-token", verifyToken, async (req, res) => {
+  try {
+    const userId = req.user.id || req.user.userId;
+    const parsed = parseSandboxToken(req.body?.accessToken);
+
+    if (!parsed.valid) {
+      return res.status(400).json({ success: false, error: parsed.error });
+    }
+    if (parsed.isExpired) {
+      return res.status(400).json({
+        success: false,
+        error: `Sandbox token expired on ${parsed.expiresAt.toISOString()}. Generate a new token in the Upstox Developer Console.`,
+      });
+    }
+
+    await dbWrapper.upsertSandboxToken(userId, {
+      accessToken: parsed.token,
+      upstoxUserId: parsed.upstoxUserId,
+      issuedAt: parsed.issuedAt,
+      expiresAt: parsed.expiresAt,
+    });
+
+    res.status(200).json({
+      success: true,
+      data: {
+        configured: true,
+        source: 'db',
+        isExpired: false,
+        issuedAt: parsed.issuedAt,
+        expiresAt: parsed.expiresAt,
+        upstoxUserId: parsed.upstoxUserId,
+        maskedToken: maskToken(parsed.token),
+      },
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+upstoxs.delete("/upstoxs/sandbox-token", verifyToken, async (req, res) => {
+  try {
+    const userId = req.user.id || req.user.userId;
+    await dbWrapper.deleteSandboxToken(userId);
+    const resolved = await resolveSandboxToken(userId);
+    res.status(200).json({
+      success: true,
+      data: {
+        configured: resolved.configured,
+        source: resolved.source,
+        isExpired: resolved.isExpired,
+        issuedAt: resolved.issuedAt,
+        expiresAt: resolved.expiresAt,
+        upstoxUserId: resolved.upstoxUserId,
+        maskedToken: resolved.maskedToken,
+      },
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
 });
 
 export default upstoxs;

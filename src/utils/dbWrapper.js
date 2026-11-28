@@ -22,6 +22,10 @@ import PaperPortfolioSQL from '../schema/RDB/paperPortfolio.js';
 import PaperPortfolioMongo from '../schema/Mongo/paperPortfolio.js';
 import AlertSQL from '../schema/RDB/alert.js';
 import AlertMongo from '../schema/Mongo/alert.js';
+import SandboxTokenSQL from '../schema/RDB/sandboxToken.js';
+import SandboxTokenMongo from '../schema/Mongo/sandboxToken.js';
+import WormSnapshotSQL from '../schema/RDB/wormSnapshot.js';
+import WormSnapshotMongo from '../schema/Mongo/wormSnapshot.js';
 import SaInsightSQL from '../schema/RDB/saInsight.js';
 import SaInsightMongo from '../schema/Mongo/saInsight.js';
 import UniverseMongo from '../schema/Mongo/universe.js';
@@ -534,6 +538,66 @@ const getPaperTrades = async (userId) => {
   }
 };
 
+const getPendingPaperTrades = async (userId = null) => {
+  try {
+    const query = userId ? { userId: String(userId), status: 'PENDING' } : { status: 'PENDING' };
+    if (USE_MONGO) {
+      return await PaperTradeMongo.find(query).sort({ timestamp: 1 }).exec();
+    } else {
+      return await PaperTradeSQL.findAll({
+        where: query,
+        order: [['timestamp', 'ASC']],
+      });
+    }
+  } catch (error) {
+    console.error('Error in getPendingPaperTrades:', error);
+    return [];
+  }
+};
+
+const getPaperTradeById = async (id) => {
+  try {
+    if (USE_MONGO) {
+      return await PaperTradeMongo.findById(id).exec();
+    } else {
+      return await PaperTradeSQL.findByPk(id);
+    }
+  } catch (error) {
+    console.error('Error in getPaperTradeById:', error);
+    return null;
+  }
+};
+
+const updatePaperTrade = async (id, updates) => {
+  try {
+    if (USE_MONGO) {
+      return await PaperTradeMongo.findByIdAndUpdate(id, { $set: updates }, { new: true }).exec();
+    } else {
+      const existing = await PaperTradeSQL.findByPk(id);
+      if (existing) {
+        return await existing.update(updates);
+      }
+      return null;
+    }
+  } catch (error) {
+    console.error('Error in updatePaperTrade:', error);
+    throw error;
+  }
+};
+
+const getAllPaperPortfolios = async () => {
+  try {
+    if (USE_MONGO) {
+      return await PaperPortfolioMongo.find().exec();
+    } else {
+      return await PaperPortfolioSQL.findAll();
+    }
+  } catch (error) {
+    console.error('Error in getAllPaperPortfolios:', error);
+    return [];
+  }
+};
+
 const getPaperPortfolio = async (userId) => {
   try {
     if (USE_MONGO) {
@@ -708,6 +772,113 @@ const getInstrumentBySymbol = async (tradingSymbol) => {
   }
 };
 
+const getSandboxToken = async (userId) => {
+  try {
+    const userIdStr = String(userId);
+    if (USE_MONGO) {
+      return await SandboxTokenMongo.findOne({ userId: userIdStr }).exec();
+    } else {
+      return await SandboxTokenSQL.findOne({ where: { userId: userIdStr } });
+    }
+  } catch (error) {
+    console.error('Error in getSandboxToken:', error);
+    return null;
+  }
+};
+
+const upsertSandboxToken = async (userId, data) => {
+  try {
+    const userIdStr = String(userId);
+    const payload = {
+      userId: userIdStr,
+      accessToken: data.accessToken,
+      upstoxUserId: data.upstoxUserId || null,
+      issuedAt: data.issuedAt || null,
+      expiresAt: data.expiresAt || null,
+    };
+
+    if (USE_MONGO) {
+      return await SandboxTokenMongo.findOneAndUpdate(
+        { userId: userIdStr },
+        { $set: payload },
+        { upsert: true, new: true }
+      );
+    } else {
+      const existing = await SandboxTokenSQL.findOne({ where: { userId: userIdStr } });
+      if (existing) {
+        return await existing.update(payload);
+      }
+      return await SandboxTokenSQL.create(payload);
+    }
+  } catch (error) {
+    console.error('Error in upsertSandboxToken:', error);
+    throw error;
+  }
+};
+
+const deleteSandboxToken = async (userId) => {
+  try {
+    const userIdStr = String(userId);
+    if (USE_MONGO) {
+      return await SandboxTokenMongo.findOneAndDelete({ userId: userIdStr }).exec();
+    } else {
+      const existing = await SandboxTokenSQL.findOne({ where: { userId: userIdStr } });
+      if (existing) {
+        return await existing.destroy();
+      }
+      return null;
+    }
+  } catch (error) {
+    console.error('Error in deleteSandboxToken:', error);
+    throw error;
+  }
+};
+
+const getWormSnapshot = async (date = null) => {
+  try {
+    if (USE_MONGO) {
+      if (date) {
+        return await WormSnapshotMongo.findOne({ date }).lean().exec();
+      }
+      return await WormSnapshotMongo.findOne().sort({ date: -1 }).lean().exec();
+    } else {
+      if (date) {
+        return await WormSnapshotSQL.findByPk(date);
+      }
+      return await WormSnapshotSQL.findOne({ order: [['date', 'DESC']] });
+    }
+  } catch (error) {
+    console.error('Error in getWormSnapshot:', error);
+    return null;
+  }
+};
+
+const upsertWormSnapshot = async (date, data) => {
+  try {
+    const payload = {
+      date,
+      points: data.points || [],
+      latestQuotes: data.latestQuotes || {},
+    };
+    if (USE_MONGO) {
+      return await WormSnapshotMongo.findOneAndUpdate(
+        { date },
+        { $set: payload },
+        { upsert: true, new: true }
+      ).lean().exec();
+    } else {
+      const existing = await WormSnapshotSQL.findByPk(date);
+      if (existing) {
+        return await existing.update(payload);
+      }
+      return await WormSnapshotSQL.create(payload);
+    }
+  } catch (error) {
+    console.error('Error in upsertWormSnapshot:', error);
+    throw error;
+  }
+};
+
 export default {
   upsertInstrument52WeekStats,
   getAllInstrument52WeekStats,
@@ -733,7 +904,11 @@ export default {
   upsertUserSettings,
   savePaperTrade,
   getPaperTrades,
+  getPendingPaperTrades,
+  getPaperTradeById,
+  updatePaperTrade,
   getPaperPortfolio,
+  getAllPaperPortfolios,
   upsertPaperPortfolio,
   saveAlert,
   getSaInsightByDate,
@@ -746,4 +921,9 @@ export default {
   getInstrumentBySymbol,
   getUniqueScanDates,
   getScansByDate,
+  getSandboxToken,
+  upsertSandboxToken,
+  deleteSandboxToken,
+  getWormSnapshot,
+  upsertWormSnapshot,
 };

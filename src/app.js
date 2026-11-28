@@ -47,6 +47,9 @@ app.get("/api/paper-trade/portfolio",     verifyToken, paperTradeController.getP
 app.get("/api/paper-trade/trades",        verifyToken, paperTradeController.getTrades);
 app.put("/api/paper-trade/holdings",      verifyToken, paperTradeController.updateHolding);
 app.put("/api/paper-trade/modify-order",  verifyToken, paperTradeController.modifyOrder);
+app.put("/api/paper-trade/orders/:id",    verifyToken, paperTradeController.modifyPendingOrder);
+app.delete("/api/paper-trade/orders/:id", verifyToken, paperTradeController.cancelPendingOrder);
+app.post("/api/paper-trade/evaluate",     verifyToken, paperTradeController.evaluatePendingOrders);
 
 app.get("/api/tv/1.1/charts", tvController.getCharts);
 app.post("/api/tv/1.1/charts", multer().none(), tvController.saveChart);

@@ -15,6 +15,10 @@ const PaperTrade = sequelize.define('PaperTrade', {
         type: DataTypes.STRING,
         allowNull: false,
     },
+    instrument_token: {
+        type: DataTypes.STRING,
+        allowNull: true,
+    },
     quantity: {
         type: DataTypes.INTEGER,
         allowNull: false,
@@ -22,6 +26,18 @@ const PaperTrade = sequelize.define('PaperTrade', {
     price: {
         type: DataTypes.FLOAT,
         allowNull: false,
+    },
+    triggerPrice: {
+        type: DataTypes.FLOAT,
+        defaultValue: 0,
+    },
+    orderType: {
+        type: DataTypes.STRING,
+        defaultValue: 'MARKET',
+    },
+    triggerCondition: {
+        type: DataTypes.STRING,
+        defaultValue: '',
     },
     type: {
         type: DataTypes.STRING, // 'BUY' or 'SELL'
@@ -47,13 +63,29 @@ const PaperTrade = sequelize.define('PaperTrade', {
         type: DataTypes.FLOAT,
         defaultValue: 0,
     },
+    sandboxOrderIds: {
+        type: DataTypes.JSONB,
+        defaultValue: [],
+    },
+    slSandboxOrderIds: {
+        type: DataTypes.JSONB,
+        defaultValue: [],
+    },
     timestamp: {
         type: DataTypes.DATE,
         defaultValue: DataTypes.NOW,
     },
+    executedAt: {
+        type: DataTypes.DATE,
+        allowNull: true,
+    },
     status: {
         type: DataTypes.STRING,
         defaultValue: 'EXECUTED',
+    },
+    rejectionReason: {
+        type: DataTypes.STRING,
+        defaultValue: '',
     },
 }, {
     tableName: 'paper_trades',

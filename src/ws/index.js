@@ -1,60 +1,98 @@
 import dotenv from 'dotenv';
 import UpstoxClient from "upstox-js-sdk";
-import niftymidsmall400float from '../index/niftymidsmall400.json' with { type: "json" };
-import niftylargeCap from '../index/niftylargecap.json' with { type: "json" };
+import universe from '../index/universe.json' with { type: "json" };
 import { processNewHighScan, process4PercentBOScan, processBollarBOScan, processSLTBScan, processBullishReversalScan, processAntsScan } from "../utils/scans.js";
-import { intiateAccessTokenReq } from './utils.js';
 import dbWrapper from '../utils/dbWrapper.js';
+import { processLiveTickForPaperOrders } from '../services/paperExecutionService.js';
+import { startWormCollector, updateWormQuoteFromWs } from '../services/wormService.js';
 
 dotenv.config();
 
-const scripts = niftymidsmall400float;
-const instruments = scripts.map((script) => script.instrument_key);
-const niftylargeCaps = niftylargeCap.map((script) => script.instrument_key);
-const stockUniverse = [...instruments, ...niftylargeCaps];
+// Upstox Normal tier combined Full subscription limit is 1500 instrument keys
+const MAX_NORMAL_FULL_KEYS = 1500;
+const stockUniverse = Array.from(
+  new Set(universe.map((script) => script.instrument_key).filter(Boolean))
+).slice(0, MAX_NORMAL_FULL_KEYS);
+
+const isNseMarketOpenIst = () => {
+  const ist = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+  const day = ist.getDay();
+  if (day === 0 || day === 6) return false;
+  const mins = ist.getHours() * 60 + ist.getMinutes();
+  return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 30;
+};
 
 export const connectWsUpstoxs = async (retryCount = 0) => {
   const token = process.env.UPSTOXS_ANALYTICS_TOKEN;
-  let defaultClient = UpstoxClient.ApiClient.instance;
+  const defaultClient = UpstoxClient.ApiClient.instance;
   const OAUTH2 = defaultClient.authentications["OAUTH2"];
 
   if (token) {
     OAUTH2.accessToken = token;
   } else {
-    OAUTH2.accessToken = process.env.LOWER_ENV === 'true'
-      ? process.env.UPSTOXS_ANALYTICS_TOKEN
-      : await dbWrapper.getTokenFromDB();
+    OAUTH2.accessToken = await dbWrapper.getTokenFromDB();
+  }
+
+  if (!OAUTH2.accessToken) {
+    console.warn('⚠️ No Upstox token available for backend WebSocket.');
+    return;
   }
 
   console.log('🔑 Token retrieved for WebSocket connection:', OAUTH2.accessToken.slice(-10));
 
   const streamer = new UpstoxClient.MarketDataStreamerV3(stockUniverse, "full");
-
   streamer.autoReconnect(false);
   streamer.connect();
-
-  streamer.on("open", () => {
-    console.log("✅ WebSocket connected successfully.");
-    retryCount = 0; // Reset retry count on successful connection
+  startWormCollector().catch((err) => {
+    console.error('[WormService] Failed to start collector:', err.message);
   });
 
+  let lastMessageAt = Date.now();
   let isReconnecting = false;
+  let watchdogTimer = null;
+
+  const cleanupWatchdog = () => {
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+  };
+
   const handleReconnect = () => {
     if (isReconnecting) return;
     isReconnecting = true;
+    cleanupWatchdog();
 
-    if (process.env.LOWER_ENV !== 'true') {
-      const delay = 5 * 60 * 1000; // 5 minutes in milliseconds
-      console.log(`⏳ Reconnecting in 5 minutes (Retry ${retryCount + 1})...`);
-      setTimeout(() => {
-        connectWsUpstoxs(retryCount + 1);
-      }, delay);
-    }
+    const delay = Math.min(5000 * Math.pow(2, retryCount), 60000);
+    console.log(`⏳ Reconnecting backend WS in ${delay / 1000}s (Retry ${retryCount + 1})...`);
+    setTimeout(() => {
+      connectWsUpstoxs(retryCount + 1);
+    }, delay);
   };
+
+  streamer.on("open", () => {
+    console.log("✅ WebSocket connected successfully.");
+    retryCount = 0;
+    lastMessageAt = Date.now();
+
+    cleanupWatchdog();
+    watchdogTimer = setInterval(() => {
+      if (isNseMarketOpenIst() && Date.now() - lastMessageAt > 60000) {
+        console.warn("⚠️ Backend WS stale during market hours (>60s without ticks). Reconnecting...");
+        try {
+          streamer.disconnect?.();
+        } catch {
+          // ignore disconnect errors
+        }
+        handleReconnect();
+      }
+    }, 20000);
+  });
 
   let lastPreMarketLogTime = 0;
 
   streamer.on("message", async (data) => {
+    lastMessageAt = Date.now();
     try {
       const parsed = JSON.parse(data.toString("utf-8"));
       if (parsed.type !== "live_feed" || !parsed.feeds) return;
@@ -63,7 +101,7 @@ export const connectWsUpstoxs = async (retryCount = 0) => {
       const istDate = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
       const isPreMarket = istDate.getHours() === 9 && istDate.getMinutes() >= 0 && istDate.getMinutes() <= 15;
 
-      if (isPreMarket && now - lastPreMarketLogTime > 10000) { // Log once every 10 seconds
+      if (isPreMarket && now - lastPreMarketLogTime > 10000) {
         lastPreMarketLogTime = now;
         const sampleSymbol = Object.keys(parsed.feeds)[0];
         if (sampleSymbol) {
@@ -73,9 +111,19 @@ export const connectWsUpstoxs = async (retryCount = 0) => {
 
       for (const symbol in parsed.feeds) {
         const feed = parsed.feeds[symbol];
-        if (!feed?.fullFeed?.marketFF?.marketOHLC) continue;
+        const ohlcDay = feed?.fullFeed?.marketFF?.marketOHLC?.ohlc?.find(x => x.interval === "1d");
+        const liveLtp = feed?.fullFeed?.marketFF?.ltpc?.ltp || ohlcDay?.close;
 
-        const ohlcDay = feed.fullFeed.marketFF.marketOHLC.ohlc.find(x => x.interval === "1d");
+        if (liveLtp > 0) {
+          processLiveTickForPaperOrders(symbol, liveLtp).catch((err) => {
+            console.error(`[PaperMatcher] Tick error for ${symbol}:`, err.message);
+          });
+        }
+
+        if (ohlcDay || liveLtp > 0) {
+          updateWormQuoteFromWs(symbol, ohlcDay, liveLtp);
+        }
+
         if (!ohlcDay) continue;
 
         processNewHighScan(symbol, ohlcDay, parsed.currentTs);
@@ -94,8 +142,8 @@ export const connectWsUpstoxs = async (retryCount = 0) => {
     console.error('Upstox MarketDataStreamerV3 error:', err.message);
     if (err.message === "Unexpected server response: 401") {
       console.log('⚠️ Token expired (401). Please re-login to Upstox.');
-      handleReconnect();
     }
+    handleReconnect();
   });
 
   streamer.on("close", (data) => {
@@ -103,4 +151,3 @@ export const connectWsUpstoxs = async (retryCount = 0) => {
     handleReconnect();
   });
 };
-
