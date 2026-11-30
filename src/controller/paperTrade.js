@@ -159,13 +159,60 @@ export const placeOrder = async (req, res) => {
             holdings: portfolio.holdings
         });
 
-        const slSandboxOrderIds = await placeAccompanyingSandboxSL({
-            type,
-            symbol,
-            instrument_token: resolvedInstrumentToken,
-            quantity: qtyNum,
-            slPrice: effectiveSl,
-        }, authUserId);
+        const finalHolding = (portfolio.holdings || []).find((h) => h.symbol === symbol);
+        const totalHoldingQty = finalHolding ? finalHolding.quantity : qtyNum;
+
+        let slSandboxOrderIds = [];
+        if (type === 'BUY' && effectiveSl > 0 && resolvedInstrumentToken) {
+            const { token: sandboxToken } = await getValidSandboxToken(authUserId);
+            if (sandboxToken) {
+                try {
+                    const orderBookResp = await axios.get(
+                        `${SANDBOX_BASE}/v2/order/retrieve-all`,
+                        { headers: sandboxHeaders(sandboxToken) }
+                    );
+                    const orders = orderBookResp.data?.data || [];
+                    const activeSLOrder = orders.find(o =>
+                        o.trading_symbol === symbol &&
+                        o.transaction_type === 'SELL' &&
+                        (o.order_type === 'SL' || o.order_type === 'SL-M') &&
+                        !(o.status?.toLowerCase() === 'complete' ||
+                            o.status?.toLowerCase() === 'filled' ||
+                            o.status?.toLowerCase() === 'rejected' ||
+                            o.status?.toLowerCase() === 'cancelled')
+                    );
+
+                    if (activeSLOrder) {
+                        console.log(`[PaperTrade Sandbox] Existing active SL order ${activeSLOrder.order_id} found for ${symbol}. Updating exit quantity to ${totalHoldingQty} and SL to ₹${effectiveSl}`);
+                        const modifyBody = {
+                            order_id: activeSLOrder.order_id,
+                            quantity: totalHoldingQty,
+                            order_type: 'SL',
+                            validity: 'DAY',
+                            price: Number(effectiveSl),
+                            trigger_price: Number(effectiveSl),
+                            disclosed_quantity: 0
+                        };
+                        const modifyResp = await axios.put(
+                            `${SANDBOX_BASE}/v3/order/modify`,
+                            modifyBody,
+                            { headers: sandboxHeaders(sandboxToken) }
+                        );
+                        slSandboxOrderIds = [activeSLOrder.order_id];
+                    } else {
+                        slSandboxOrderIds = await placeAccompanyingSandboxSL({
+                            type,
+                            symbol,
+                            instrument_token: resolvedInstrumentToken,
+                            quantity: totalHoldingQty,
+                            slPrice: effectiveSl,
+                        }, authUserId);
+                    }
+                } catch (sbErr) {
+                    console.warn(`[PaperTrade Sandbox] Failed to sync accompanying SL order for ${symbol}:`, sbErr.response?.data || sbErr.message);
+                }
+            }
+        }
 
         const trade = await dbWrapper.savePaperTrade({
             userId,
@@ -336,7 +383,7 @@ export const updateHolding = async (req, res) => {
 
                     const modifyBody = {
                         order_id: activeSLOrder.order_id,
-                        quantity: activeSLOrder.quantity,
+                        quantity: portfolio.holdings[holdingIndex].quantity || activeSLOrder.quantity,
                         order_type: 'SL', // Set to SL (Stop Loss Limit)
                         validity: 'DAY',
                         price: Number(sl),         // Limit price = Breakeven price
