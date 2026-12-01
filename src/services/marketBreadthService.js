@@ -291,8 +291,8 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
                             else if (pctChange34d <= -13) dayStats.down13Pct34d++;
                         }
 
-                        // Strong Start Count
-                        if (low >= open) {
+                        // Strong Start Count (1% tolerance below open)
+                        if (open > 0 && low >= open * 0.99) {
                             dayStats.strongStartCount++;
                         }
 
@@ -708,7 +708,7 @@ export const syncIntradayMarketBreadth = async () => {
                 }
 
                 // Strong Start
-                if (low >= open) s.strongStartCount++;
+                if (open > 0 && low >= open * 0.99) s.strongStartCount++;
 
                 // Up 80% from 52WL
                 const fiftyTwoWeekLow = fiftyTwoWeekLowMap.get(instrument.instrument_key);

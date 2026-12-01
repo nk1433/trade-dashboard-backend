@@ -112,7 +112,7 @@ router.post("/sync-daily-market-breadth", async (req, res) => {
             if (pctChange >= 4) { dayStats.upCount++; }
             else if (pctChange <= -4) { dayStats.downCount++; }
 
-            if (low >= open) { dayStats.strongStartCount++; }
+            if (open > 0 && low >= open * 0.99) { dayStats.strongStartCount++; }
 
             const pctChange5d = pctChange5dMap.get(date);
             if (pctChange5d !== undefined) {
