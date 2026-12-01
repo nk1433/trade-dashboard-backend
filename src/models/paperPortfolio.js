@@ -19,7 +19,11 @@ const paperPortfolioSchema = new mongoose.Schema({
         currentValue: Number,
         pnl: Number,
         pnlPercentage: Number,
-        sl: Number
+        sl: Number,
+        note: {
+            type: String,
+            default: ''
+        }
     }]
 });
 

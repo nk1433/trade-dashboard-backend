@@ -331,7 +331,7 @@ export const getTrades = async (req, res) => {
 
 export const updateHolding = async (req, res) => {
     try {
-        const { userId, symbol, sl } = req.body;
+        const { userId, symbol, sl, note } = req.body;
 
         if (!userId || !symbol) {
             return res.status(400).json({ status: 'error', error: 'Missing required fields' });
@@ -353,6 +353,9 @@ export const updateHolding = async (req, res) => {
         // Update fields if provided
         if (sl !== undefined) {
             portfolio.holdings[holdingIndex].sl = sl;
+        }
+        if (note !== undefined) {
+            portfolio.holdings[holdingIndex].note = String(note);
         }
 
         // ── Modify Sandbox Stop-Loss Order if configured ─────────────────────
