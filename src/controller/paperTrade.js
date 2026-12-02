@@ -1,15 +1,19 @@
 import dbWrapper from '../utils/dbWrapper.js';
-import axios from 'axios';
-import { SANDBOX_BASE, sandboxHeaders, getValidSandboxToken } from '../utils/sandboxTokenHelper.js';
 import {
     placeSandboxOrder,
     placeAccompanyingSandboxSL,
+    computeSellSlPrices,
     determineTriggerCondition,
     applyTradeToPortfolio,
     loadOrCreatePortfolio,
     evaluatePaperOrdersForUser,
     invalidatePaperMatcherCache,
 } from '../services/paperExecutionService.js';
+import {
+    modifyBrokerOrder,
+    cancelBrokerOrder,
+    findActiveSellSlOrder,
+} from '../services/upstoxBrokerService.js';
 
 export const placeOrder = async (req, res) => {
     try {
@@ -164,53 +168,32 @@ export const placeOrder = async (req, res) => {
 
         let slSandboxOrderIds = [];
         if (type === 'BUY' && effectiveSl > 0 && resolvedInstrumentToken) {
-            const { token: sandboxToken } = await getValidSandboxToken(authUserId);
-            if (sandboxToken) {
-                try {
-                    const orderBookResp = await axios.get(
-                        `${SANDBOX_BASE}/v2/order/retrieve-all`,
-                        { headers: sandboxHeaders(sandboxToken) }
-                    );
-                    const orders = orderBookResp.data?.data || [];
-                    const activeSLOrder = orders.find(o =>
-                        o.trading_symbol === symbol &&
-                        o.transaction_type === 'SELL' &&
-                        (o.order_type === 'SL' || o.order_type === 'SL-M') &&
-                        !(o.status?.toLowerCase() === 'complete' ||
-                            o.status?.toLowerCase() === 'filled' ||
-                            o.status?.toLowerCase() === 'rejected' ||
-                            o.status?.toLowerCase() === 'cancelled')
-                    );
-
-                    if (activeSLOrder) {
-                        console.log(`[PaperTrade Sandbox] Existing active SL order ${activeSLOrder.order_id} found for ${symbol}. Updating exit quantity to ${totalHoldingQty} and SL to ₹${effectiveSl}`);
-                        const modifyBody = {
-                            order_id: activeSLOrder.order_id,
-                            quantity: totalHoldingQty,
-                            order_type: 'SL',
-                            validity: 'DAY',
-                            price: Number(effectiveSl),
-                            trigger_price: Number(effectiveSl),
-                            disclosed_quantity: 0
-                        };
-                        const modifyResp = await axios.put(
-                            `${SANDBOX_BASE}/v3/order/modify`,
-                            modifyBody,
-                            { headers: sandboxHeaders(sandboxToken) }
-                        );
-                        slSandboxOrderIds = [activeSLOrder.order_id];
-                    } else {
-                        slSandboxOrderIds = await placeAccompanyingSandboxSL({
-                            type,
-                            symbol,
-                            instrument_token: resolvedInstrumentToken,
-                            quantity: totalHoldingQty,
-                            slPrice: effectiveSl,
-                        }, authUserId);
-                    }
-                } catch (sbErr) {
-                    console.warn(`[PaperTrade Sandbox] Failed to sync accompanying SL order for ${symbol}:`, sbErr.response?.data || sbErr.message);
+            try {
+                const activeSLOrder = await findActiveSellSlOrder(symbol, authUserId, { tradingMode: 'SANDBOX' });
+                if (activeSLOrder) {
+                    const { triggerPrice, limitPrice } = computeSellSlPrices(effectiveSl);
+                    console.log(`[PaperTrade Sandbox] Existing active SL order ${activeSLOrder.order_id} found for ${symbol}. Updating exit quantity to ${totalHoldingQty} and SL trigger to ₹${triggerPrice} (limit ₹${limitPrice})`);
+                    await modifyBrokerOrder({
+                        order_id: activeSLOrder.order_id,
+                        quantity: totalHoldingQty,
+                        order_type: 'SL',
+                        validity: 'DAY',
+                        price: limitPrice,
+                        trigger_price: triggerPrice,
+                        disclosed_quantity: 0,
+                    }, authUserId, { tradingMode: 'SANDBOX' });
+                    slSandboxOrderIds = [activeSLOrder.order_id];
+                } else {
+                    slSandboxOrderIds = await placeAccompanyingSandboxSL({
+                        type,
+                        symbol,
+                        instrument_token: resolvedInstrumentToken,
+                        quantity: totalHoldingQty,
+                        slPrice: effectiveSl,
+                    }, authUserId);
                 }
+            } catch (sbErr) {
+                console.warn(`[PaperTrade Sandbox] Failed to sync accompanying SL order for ${symbol}:`, sbErr.response?.data || sbErr.message);
             }
         }
 
@@ -358,48 +341,26 @@ export const updateHolding = async (req, res) => {
             portfolio.holdings[holdingIndex].note = String(note);
         }
 
-        // ── Modify Sandbox Stop-Loss Order if configured ─────────────────────
+        // ── Modify Broker Stop-Loss Order if configured ──────────────────────
         const authUserId = req.user?.id || req.user?.userId || userId;
-        const { token: sandboxToken } = await getValidSandboxToken(authUserId);
-        if (sandboxToken && sl !== undefined) {
+        if (sl !== undefined) {
             try {
-                // 1. Get sandbox order book
-                const orderBookResp = await axios.get(
-                    `${SANDBOX_BASE}/v2/order/retrieve-all`,
-                    { headers: sandboxHeaders(sandboxToken) }
-                );
-
-                const orders = orderBookResp.data?.data || [];
-                // 2. Find active stop loss order for this symbol
-                const activeSLOrder = orders.find(o =>
-                    o.trading_symbol === symbol &&
-                    o.transaction_type === 'SELL' &&
-                    (o.order_type === 'SL' || o.order_type === 'SL-M') &&
-                    !(o.status?.toLowerCase() === 'complete' ||
-                        o.status?.toLowerCase() === 'filled' ||
-                        o.status?.toLowerCase() === 'rejected' ||
-                        o.status?.toLowerCase() === 'cancelled')
-                );
+                const activeSLOrder = await findActiveSellSlOrder(symbol, authUserId, { tradingMode: 'SANDBOX' });
 
                 if (activeSLOrder) {
-                    console.log(`[PaperTrade Sandbox] Found active stop loss order ${activeSLOrder.order_id} for ${symbol}. Modifying to breakeven price: ${sl}`);
+                    const { triggerPrice, limitPrice } = computeSellSlPrices(sl);
+                    console.log(`[PaperTrade Sandbox] Found active stop loss order ${activeSLOrder.order_id} for ${symbol}. Modifying to trigger ₹${triggerPrice}, limit ₹${limitPrice}`);
 
-                    const modifyBody = {
+                    const modifyResp = await modifyBrokerOrder({
                         order_id: activeSLOrder.order_id,
                         quantity: portfolio.holdings[holdingIndex].quantity || activeSLOrder.quantity,
-                        order_type: 'SL', // Set to SL (Stop Loss Limit)
+                        order_type: 'SL',
                         validity: 'DAY',
-                        price: Number(sl),         // Limit price = Breakeven price
-                        trigger_price: Number(sl), // Trigger price = Breakeven price
-                        disclosed_quantity: 0
-                    };
-
-                    const modifyResp = await axios.put(
-                        `${SANDBOX_BASE}/v3/order/modify`,
-                        modifyBody,
-                        { headers: sandboxHeaders(sandboxToken) }
-                    );
-                    console.log(`[PaperTrade Sandbox] SL order modified successfully:`, modifyResp.data);
+                        price: limitPrice,
+                        trigger_price: triggerPrice,
+                        disclosed_quantity: 0,
+                    }, authUserId, { tradingMode: 'SANDBOX' });
+                    console.log(`[PaperTrade Sandbox] SL order modified successfully:`, modifyResp);
                 } else {
                     console.log(`[PaperTrade Sandbox] No active stop-loss order found for ${symbol} — placing new SL order.`);
                     const holding = portfolio.holdings[holdingIndex];
@@ -438,22 +399,17 @@ export const updateHolding = async (req, res) => {
     }
 };
 
-// ── Modify Order (sandbox only) ───────────────────────────────────────────────
+// ── Modify Order (broker V3) ─────────────────────────────────────────────────
 export const modifyOrder = async (req, res) => {
     try {
         const authUserId = req.user?.id || req.user?.userId;
-        const { token: sandboxToken, error: tokenError, status: tokenStatus } = await getValidSandboxToken(authUserId);
-        if (!sandboxToken) {
-            return res.status(tokenStatus).json({ status: 'error', error: tokenError });
-        }
-
         const { order_id, quantity, order_type, validity, price, trigger_price, disclosed_quantity } = req.body;
 
         if (!order_id) {
             return res.status(400).json({ status: 'error', error: 'Missing order_id' });
         }
 
-        const body = {
+        const data = await modifyBrokerOrder({
             order_id,
             quantity,
             order_type,
@@ -461,20 +417,14 @@ export const modifyOrder = async (req, res) => {
             price: price ?? 0,
             trigger_price: trigger_price ?? 0,
             disclosed_quantity: disclosed_quantity ?? 0,
-        };
+        }, authUserId, { tradingMode: 'SANDBOX' });
 
-        const resp = await axios.put(
-            `${SANDBOX_BASE}/v3/order/modify`,
-            body,
-            { headers: sandboxHeaders(sandboxToken) }
-        );
-
-        console.log('[PaperTrade Sandbox] Order modified:', order_id, resp.data);
-        res.status(resp.status).json({ ...resp.data, _sandbox: true });
+        console.log('[PaperTrade Sandbox] Order modified:', order_id, data);
+        res.status(200).json({ ...data, _sandbox: true });
     } catch (error) {
         console.error('[PaperTrade Sandbox] Modify order failed:', error.response?.data || error.message);
-        const status = error.response?.status || 500;
-        const message = error.response?.data || { error: 'Internal server error' };
+        const status = error.statusCode || error.response?.status || 500;
+        const message = error.response?.data || { error: error.message || 'Internal server error' };
         res.status(status).json(message);
     }
 };
@@ -491,13 +441,10 @@ export const cancelPendingOrder = async (req, res) => {
         }
 
         const authUserId = req.user?.id || req.user?.userId || trade.userId;
-        const { token: sandboxToken } = await getValidSandboxToken(authUserId);
-        if (sandboxToken && Array.isArray(trade.sandboxOrderIds)) {
+        if (Array.isArray(trade.sandboxOrderIds)) {
             for (const orderId of trade.sandboxOrderIds) {
                 try {
-                    await axios.delete(`${SANDBOX_BASE}/v3/order/cancel?order_id=${orderId}`, {
-                        headers: sandboxHeaders(sandboxToken),
-                    });
+                    await cancelBrokerOrder(orderId, authUserId, { tradingMode: 'SANDBOX' });
                 } catch (err) {
                     console.warn(`[PaperTrade Sandbox] Cancel ${orderId} warning:`, err.response?.data || err.message);
                 }
@@ -532,11 +479,10 @@ export const modifyPendingOrder = async (req, res) => {
         const nextSl = slPrice !== undefined ? Number(slPrice) : Number(trade.slPrice || 0);
 
         const authUserId = req.user?.id || req.user?.userId || trade.userId;
-        const { token: sandboxToken } = await getValidSandboxToken(authUserId);
-        if (sandboxToken && Array.isArray(trade.sandboxOrderIds)) {
+        if (Array.isArray(trade.sandboxOrderIds)) {
             for (const orderId of trade.sandboxOrderIds) {
                 try {
-                    await axios.put(`${SANDBOX_BASE}/v3/order/modify`, {
+                    await modifyBrokerOrder({
                         order_id: orderId,
                         quantity: nextQty,
                         order_type: trade.orderType || 'LIMIT',
@@ -544,7 +490,7 @@ export const modifyPendingOrder = async (req, res) => {
                         price: trade.orderType === 'SL-M' ? 0 : nextPrice,
                         trigger_price: (trade.orderType === 'SL' || trade.orderType === 'SL-M') ? nextTrigger : 0,
                         disclosed_quantity: 0,
-                    }, { headers: sandboxHeaders(sandboxToken) });
+                    }, authUserId, { tradingMode: 'SANDBOX' });
                 } catch (err) {
                     console.warn(`[PaperTrade Sandbox] Modify ${orderId} warning:`, err.response?.data || err.message);
                 }

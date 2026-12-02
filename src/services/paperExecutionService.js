@@ -1,6 +1,10 @@
-import axios from 'axios';
 import dbWrapper from '../utils/dbWrapper.js';
-import { SANDBOX_BASE, sandboxHeaders, getValidSandboxToken } from '../utils/sandboxTokenHelper.js';
+import {
+  placeBrokerOrder,
+  computeSellSlPrices as computeBrokerSellSlPrices,
+} from './upstoxBrokerService.js';
+
+export const computeSellSlPrices = computeBrokerSellSlPrices;
 
 const CACHE_TTL_MS = 10000;
 let cacheLastLoadedAt = 0;
@@ -99,46 +103,7 @@ export const isPriceTriggered = ({ ltp, targetPrice, condition }) => {
 };
 
 export const placeSandboxOrder = async (orderPayload, userId) => {
-  const { token: sandboxToken, error: tokenError, status: tokenStatus } = await getValidSandboxToken(userId);
-  if (!sandboxToken) {
-    const err = new Error(tokenError);
-    err.statusCode = tokenStatus;
-    throw err;
-  }
-  if (!orderPayload.instrument_token) {
-    const err = new Error('Unable to place sandbox order: Missing instrument_token.');
-    err.statusCode = 400;
-    throw err;
-  }
-
-  const normalizedOrderType = String(orderPayload.order_type || 'MARKET').toUpperCase();
-  const body = {
-    quantity: Number(orderPayload.quantity),
-    product: orderPayload.product || 'D',
-    validity: orderPayload.validity || 'DAY',
-    price: Number(orderPayload.price) || 0,
-    tag: orderPayload.tag || 'paper-trade',
-    instrument_token: orderPayload.instrument_token,
-    order_type: normalizedOrderType,
-    transaction_type: orderPayload.transaction_type,
-    disclosed_quantity: Number(orderPayload.disclosed_quantity) || 0,
-    trigger_price: Number(orderPayload.trigger_price) || 0,
-    is_amo: orderPayload.is_amo ?? false,
-    slice: orderPayload.slice ?? false,
-  };
-
-  if (body.order_type === 'MARKET' || body.order_type === 'SL-M') {
-    body.price = 0;
-  }
-  if (body.order_type !== 'SL' && body.order_type !== 'SL-M') {
-    body.trigger_price = 0;
-  }
-
-  const url = `${SANDBOX_BASE}/v3/order/place`;
-  console.log(`[PaperTrade Sandbox] POST ${url}`, JSON.stringify(body));
-
-  const resp = await axios.post(url, body, { headers: sandboxHeaders(sandboxToken) });
-  return resp.data;
+  return placeBrokerOrder(orderPayload, userId, { tradingMode: 'SANDBOX' });
 };
 
 export const placeAccompanyingSandboxSL = async (trade, userId) => {
@@ -147,14 +112,15 @@ export const placeAccompanyingSandboxSL = async (trade, userId) => {
   }
 
   try {
+    const { triggerPrice, limitPrice } = computeSellSlPrices(trade.slPrice);
     const slResp = await placeSandboxOrder(
       {
         instrument_token: trade.instrument_token,
         quantity: trade.quantity,
         product: 'D',
         validity: 'DAY',
-        price: Number(trade.slPrice),
-        trigger_price: Number(trade.slPrice),
+        price: limitPrice,
+        trigger_price: triggerPrice,
         order_type: 'SL',
         transaction_type: 'SELL',
         tag: 'paper-sl',

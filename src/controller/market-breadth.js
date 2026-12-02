@@ -149,7 +149,7 @@ router.post("/sync-daily-market-breadth", async (req, res) => {
   }
 });
 
-router.get("/market-breadth", verifyToken, async (req, res) => {
+router.get("/market-breadth", async (req, res) => {
   try {
     const breadthData = await dbWrapper.getAllMarketBreadth({
       order: [["date", "DESC"]]
