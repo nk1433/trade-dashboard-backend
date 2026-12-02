@@ -77,6 +77,7 @@ export const computeWormPoint = (quotesMap) => {
 
   let newHighs = 0;
   let newLows = 0;
+  let strongStartCount = 0;
   let turnover = 0;
   let upTurnover = 0;
   let downTurnover = 0;
@@ -93,6 +94,7 @@ export const computeWormPoint = (quotesMap) => {
       activeCount++;
       if (high > 0 && ltp === high) newHighs++;
       if (low > 0 && ltp === low) newLows++;
+      if (open > 0 && low >= open * 0.99) strongStartCount++;
 
       const stockTurnover = ltp * vol;
       turnover += stockTurnover;
@@ -109,6 +111,7 @@ export const computeWormPoint = (quotesMap) => {
     ts: now.getTime(),
     newHighs,
     newLows,
+    strongStartCount,
     turnover,
     upTurnover,
     downTurnover,

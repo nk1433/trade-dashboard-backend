@@ -5,6 +5,7 @@ const wormPointSchema = new mongoose.Schema({
   ts: { type: Number, required: true },
   newHighs: { type: Number, default: 0 },
   newLows: { type: Number, default: 0 },
+  strongStartCount: { type: Number, default: 0 },
   turnover: { type: Number, default: 0 },
   upTurnover: { type: Number, default: 0 },
   downTurnover: { type: Number, default: 0 },
