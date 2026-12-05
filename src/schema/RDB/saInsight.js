@@ -7,6 +7,22 @@ const SaInsight = sequelize.define('SaInsight', {
     primaryKey: true,
     allowNull: false
   },
+  swingAge: {
+    type: DataTypes.STRING,
+    allowNull: true
+  },
+  strengthSource: {
+    type: DataTypes.STRING,
+    allowNull: true
+  },
+  allowedEntries: {
+    type: DataTypes.STRING,
+    allowNull: true
+  },
+  maxSizeCap: {
+    type: DataTypes.STRING,
+    allowNull: true
+  },
   bias: {
     type: DataTypes.TEXT,
     allowNull: true
@@ -53,6 +69,10 @@ const SaInsight = sequelize.define('SaInsight', {
   },
   notes: {
     type: DataTypes.TEXT,
+    allowNull: true
+  },
+  behaviorChecks: {
+    type: DataTypes.JSONB,
     allowNull: true
   }
 }, {

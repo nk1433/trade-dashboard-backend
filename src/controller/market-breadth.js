@@ -198,8 +198,10 @@ router.get('/market-breadth/sa-insights', verifyToken, async (req, res) => {
 router.post('/market-breadth/sa-insights', verifyToken, async (req, res) => {
   try {
     const {
-      date, bias, exploitPlan, alternativePlan, whatHappening, whyHappening, whatNext,
-      tradingObjectives, whatCanIDo, winningCharacteristics, setupWorked, setupDidntWork, notes
+      date, swingAge, strengthSource, allowedEntries, maxSizeCap,
+      bias, exploitPlan, alternativePlan, whatHappening, whyHappening, whatNext,
+      tradingObjectives, whatCanIDo, winningCharacteristics, setupWorked, setupDidntWork, notes,
+      behaviorChecks
     } = req.body;
 
     if (!date) {
@@ -208,6 +210,10 @@ router.post('/market-breadth/sa-insights', verifyToken, async (req, res) => {
 
     const savedInsight = await dbWrapper.upsertSaInsight({
       date,
+      swingAge,
+      strengthSource,
+      allowedEntries,
+      maxSizeCap,
       bias,
       exploitPlan,
       alternativePlan,
@@ -219,7 +225,8 @@ router.post('/market-breadth/sa-insights', verifyToken, async (req, res) => {
       winningCharacteristics,
       setupWorked,
       setupDidntWork,
-      notes
+      notes,
+      behaviorChecks: behaviorChecks || {}
     });
 
     res.json({
