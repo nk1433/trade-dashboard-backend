@@ -152,6 +152,31 @@ const MarketBreadth = sequelize.define('MarketBreadth', {
     allowNull: true,
     defaultValue: 0
   },
+  strongStartRatio: {
+    type: DataTypes.FLOAT,
+    allowNull: true,
+    defaultValue: 0
+  },
+  gapUpCount: {
+    type: DataTypes.INTEGER,
+    allowNull: true,
+    defaultValue: 0
+  },
+  gapUpRatio: {
+    type: DataTypes.FLOAT,
+    allowNull: true,
+    defaultValue: 0
+  },
+  gapDownCount: {
+    type: DataTypes.INTEGER,
+    allowNull: true,
+    defaultValue: 0
+  },
+  gapDownRatio: {
+    type: DataTypes.FLOAT,
+    allowNull: true,
+    defaultValue: 0
+  },
   bullishReversalCount: {
     type: DataTypes.INTEGER,
     allowNull: true,
