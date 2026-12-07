@@ -78,6 +78,8 @@ export const computeWormPoint = (quotesMap) => {
   let newHighs = 0;
   let newLows = 0;
   let strongStartCount = 0;
+  let gapUpCount = 0;
+  let gapDownCount = 0;
   let turnover = 0;
   let upTurnover = 0;
   let downTurnover = 0;
@@ -89,12 +91,15 @@ export const computeWormPoint = (quotesMap) => {
     const low = Number(q?.low) || 0;
     const vol = Number(q?.vol) || 0;
     const open = Number(q?.open) || ltp;
+    const prevClose = Number(q?.prevClose) || 0;
 
     if (ltp > 0 && vol > 0) {
       activeCount++;
       if (high > 0 && ltp === high) newHighs++;
       if (low > 0 && ltp === low) newLows++;
       if (open > 0 && low >= open * 0.99) strongStartCount++;
+      if (prevClose > 0 && open > prevClose) gapUpCount++;
+      else if (prevClose > 0 && open < prevClose) gapDownCount++;
 
       const stockTurnover = ltp * vol;
       turnover += stockTurnover;
@@ -105,6 +110,10 @@ export const computeWormPoint = (quotesMap) => {
 
   if (activeCount === 0) return null;
 
+  const strongStartRatio = strongStartCount / activeCount;
+  const gapUpRatio = gapUpCount / activeCount;
+  const gapDownRatio = gapDownCount / activeCount;
+
   const now = new Date();
   return {
     time: getIstTimeStr(now),
@@ -112,6 +121,12 @@ export const computeWormPoint = (quotesMap) => {
     newHighs,
     newLows,
     strongStartCount,
+    strongStartRatio,
+    gapUpCount,
+    gapUpRatio,
+    gapDownCount,
+    gapDownRatio,
+    activeCount,
     turnover,
     upTurnover,
     downTurnover,

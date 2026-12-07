@@ -164,9 +164,6 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
 
                     if (candles.length === 0) return;
 
-                    // Ensure ascending chronological order so candles[i - 1][4] is prevClose
-                    candles.sort((a, b) => new Date(a[0]) - new Date(b[0]));
-
                     // Assuming calculatePctChange5Days returns Map(date -> 5dPctChange)
                     const pctChange5dMap = calculatePctChange5Days(candles);
                     const priceDiff5dMap = calculatePriceDiff5Days(candles);
@@ -177,9 +174,7 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
                     const minLow5dMap = calculateMinLow5DaysMap(candles);
                     const minVolume3dMap = calculateMinVolume3DaysMap(candles);
 
-                    for (let i = 0; i < candles.length; i++) {
-                        const candle = candles[i];
-                        const prevClose = i > 0 ? candles[i - 1][4] : 0;
+                    for (const candle of candles) {
                         const date = candle[0].split("T")[0];
                         if (date < processingStartDate) continue;
                         if (!isFullSync && date !== todayStr && existingDates.has(date)) continue;
@@ -215,8 +210,6 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
                                 up50RsCount: 0,
                                 up250Rs5dCount: 0,
                                 strongStartCount: 0,
-                                gapUpCount: 0,
-                                gapDownCount: 0,
                                 // New Metrics
                                 up25PctQuarter: 0,
                                 down25PctQuarter: 0,
@@ -303,13 +296,6 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
                             dayStats.strongStartCount++;
                         }
 
-                        // Gap Up / Gap Down vs previous day's close
-                        if (prevClose > 0 && open > prevClose) {
-                            dayStats.gapUpCount++;
-                        } else if (prevClose > 0 && open < prevClose) {
-                            dayStats.gapDownCount++;
-                        }
-
                         // Check Up 80% from 52WL
                         const fiftyTwoWeekLow = fiftyTwoWeekLowMap.get(instrument.instrument_key);
                         if (fiftyTwoWeekLow && fiftyTwoWeekLow > 0) {
@@ -385,9 +371,6 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
                 down4PercentRatio: stats.total > 0 ? stats.downCount / stats.total : 0,
                 strongCloseUpRatio: stats.upCount > 0 ? stats.strongCloseUpCount / stats.upCount : 0,
                 strongCloseDownRatio: stats.downCount > 0 ? stats.strongCloseDownCount / stats.downCount : 0,
-                strongStartRatio: stats.total > 0 ? stats.strongStartCount / stats.total : 0,
-                gapUpRatio: stats.total > 0 ? stats.gapUpCount / stats.total : 0,
-                gapDownRatio: stats.total > 0 ? stats.gapDownCount / stats.total : 0,
             });
         }
 
@@ -479,11 +462,6 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
                 up50RsCount: entry.up50RsCount || 0,
                 up250Rs5dCount: entry.up250Rs5dCount || 0,
                 strongStartCount: entry.strongStartCount || 0,
-                strongStartRatio: entry.strongStartRatio || 0,
-                gapUpCount: entry.gapUpCount || 0,
-                gapUpRatio: entry.gapUpRatio || 0,
-                gapDownCount: entry.gapDownCount || 0,
-                gapDownRatio: entry.gapDownRatio || 0,
                 // New Metrics
                 up25PctQuarter: entry.up25PctQuarter || 0,
                 down25PctQuarter: entry.down25PctQuarter || 0,
@@ -675,7 +653,6 @@ export const syncIntradayMarketBreadth = async () => {
                         strongCloseUpCount: 0, strongCloseDownCount: 0,
                         up80Pct52WL: 0, up50RsCount: 0, up250Rs5dCount: 0,
                         strongStartCount: 0,
-                        gapUpCount: 0, gapDownCount: 0,
                         up25PctQuarter: 0, down25PctQuarter: 0,
                         up25PctMonth: 0, down25PctMonth: 0,
                         up50PctMonth: 0, down50PctMonth: 0,
@@ -732,11 +709,6 @@ export const syncIntradayMarketBreadth = async () => {
 
                 // Strong Start
                 if (open > 0 && low >= open * 0.99) s.strongStartCount++;
-
-                // Gap Up / Gap Down vs previous day's close
-                const prevClose = combinedCandles.length >= 2 ? combinedCandles[combinedCandles.length - 2][4] : 0;
-                if (prevClose > 0 && open > prevClose) s.gapUpCount++;
-                else if (prevClose > 0 && open < prevClose) s.gapDownCount++;
 
                 // Up 80% from 52WL
                 const fiftyTwoWeekLow = fiftyTwoWeekLowMap.get(instrument.instrument_key);
@@ -815,9 +787,6 @@ export const syncIntradayMarketBreadth = async () => {
     const down4PercentRatio    = stats.total     > 0 ? stats.downCount          / stats.total     : 0;
     const strongCloseUpRatio   = stats.upCount   > 0 ? stats.strongCloseUpCount / stats.upCount   : 0;
     const strongCloseDownRatio = stats.downCount > 0 ? stats.strongCloseDownCount / stats.downCount : 0;
-    const strongStartRatio     = stats.total     > 0 ? stats.strongStartCount     / stats.total     : 0;
-    const gapUpRatio           = stats.total     > 0 ? stats.gapUpCount           / stats.total     : 0;
-    const gapDownRatio         = stats.total     > 0 ? stats.gapDownCount         / stats.total     : 0;
 
     const sumUp5    = getRollingSum(sortedHistory, 'up4Percent',   4) + stats.upCount;
     const sumDown5  = getRollingSum(sortedHistory, 'down4Percent', 4) + stats.downCount;
@@ -849,11 +818,6 @@ export const syncIntradayMarketBreadth = async () => {
         up50RsCount:          stats.up50RsCount,
         up250Rs5dCount:       stats.up250Rs5dCount,
         strongStartCount:     stats.strongStartCount,
-        strongStartRatio,
-        gapUpCount:           stats.gapUpCount,
-        gapUpRatio,
-        gapDownCount:         stats.gapDownCount,
-        gapDownRatio,
         up20Pct5d:            stats.up20Count,
         down20Pct5d:          stats.down20Count,
         up8Pct5d:             stats.up8Count5d,

@@ -151,31 +151,6 @@ const MarketBreadthSchema = new mongoose.Schema({
     required: false,
     default: 0,
   },
-  strongStartRatio: {
-    type: Number,
-    required: false,
-    default: 0,
-  },
-  gapUpCount: {
-    type: Number,
-    required: false,
-    default: 0,
-  },
-  gapUpRatio: {
-    type: Number,
-    required: false,
-    default: 0,
-  },
-  gapDownCount: {
-    type: Number,
-    required: false,
-    default: 0,
-  },
-  gapDownRatio: {
-    type: Number,
-    required: false,
-    default: 0,
-  },
   bullishReversalCount: {
     type: Number,
     required: false,
