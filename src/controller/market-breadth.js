@@ -8,6 +8,7 @@ import { calculatePctChange5Days } from "../utils/index.js";
 import dbWrapper from '../utils/dbWrapper.js';
 import { sync52WeekMarketBreadth, syncIntradayMarketBreadth } from "../services/marketBreadthService.js";
 import { getWormSnapshotData } from "../services/wormService.js";
+import { getSectorLeadersData } from "../services/sectorRotationService.js";
 import verifyToken from "../middleware/authMiddleware.js";
 
 const router = express.Router();
@@ -261,6 +262,23 @@ router.get('/api/worm', verifyToken, async (req, res) => {
   } catch (error) {
     console.error('Failed to fetch Worm snapshot:', error);
     res.status(500).json({ status: 'error', error: 'Failed to retrieve Worm snapshot' });
+  }
+});
+
+router.get('/api/sector-leaders', verifyToken, async (req, res) => {
+  try {
+    const groupBy = req.query.groupBy === 'industry' ? 'industry' : 'sector';
+    const benchmark = req.query.benchmark || 'MIDSMALL_400';
+    const timeframe = ['1W', '1M', '3M', '6M'].includes(req.query.timeframe)
+      ? req.query.timeframe
+      : '1M';
+    const refresh = req.query.refresh === 'true';
+
+    const data = await getSectorLeadersData({ groupBy, benchmark, timeframe, refresh });
+    res.json({ status: 'success', data });
+  } catch (error) {
+    console.error('Failed to fetch sector leaders:', error);
+    res.status(500).json({ status: 'error', error: 'Failed to retrieve sector leaders data' });
   }
 });
 

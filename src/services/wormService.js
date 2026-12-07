@@ -285,6 +285,8 @@ export const startWormCollector = async () => {
   }, PERSIST_INTERVAL_MS);
 };
 
+export const getLatestQuotesSnapshot = () => latestQuotes;
+
 export const getWormSnapshotData = async ({ refresh = false } = {}) => {
   await ensureDayState();
 
