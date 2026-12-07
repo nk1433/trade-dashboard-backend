@@ -8,7 +8,7 @@ import { calculatePctChange5Days } from "../utils/index.js";
 import dbWrapper from '../utils/dbWrapper.js';
 import { sync52WeekMarketBreadth, syncIntradayMarketBreadth } from "../services/marketBreadthService.js";
 import { getWormSnapshotData } from "../services/wormService.js";
-import { getSectorLeadersData } from "../services/sectorRotationService.js";
+import { getSectorLeadersData, syncSectorHistoryCache } from "../services/sectorRotationService.js";
 import verifyToken from "../middleware/authMiddleware.js";
 
 const router = express.Router();
@@ -279,6 +279,23 @@ router.get('/api/sector-leaders', verifyToken, async (req, res) => {
   } catch (error) {
     console.error('Failed to fetch sector leaders:', error);
     res.status(500).json({ status: 'error', error: 'Failed to retrieve sector leaders data' });
+  }
+});
+
+router.post('/api/sector-leaders/sync', verifyToken, async (req, res) => {
+  try {
+    const cache = await syncSectorHistoryCache();
+    res.json({
+      status: 'success',
+      data: {
+        date: cache?.date,
+        datesCount: cache?.dates?.length || 0,
+        stocksCount: Object.keys(cache?.stockCloses || {}).length,
+      },
+    });
+  } catch (error) {
+    console.error('Failed to sync sector leaders:', error);
+    res.status(500).json({ status: 'error', error: 'Failed to sync sector leaders cache' });
   }
 });
 

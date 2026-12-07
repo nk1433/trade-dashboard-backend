@@ -1,6 +1,7 @@
 import cron from 'node-cron';
 import { sync52WeekStats } from '../services/statsService.js';
 import { sync52WeekMarketBreadth } from '../services/marketBreadthService.js';
+import { syncSectorHistoryCache } from '../services/sectorRotationService.js';
 import { intiateAccessTokenReq } from '../ws/utils.js';
 
 const setupCronJobs = () => {
@@ -23,6 +24,8 @@ const setupCronJobs = () => {
         try {
             await sync52WeekMarketBreadth();
             console.log('✅ 52-week market breadth sync cron job completed.');
+            await syncSectorHistoryCache();
+            console.log('✅ Sector rotation history sync cron job completed.');
         } catch (error) {
             console.error('❌ Error in 52-week market breadth sync cron job:', error);
         }

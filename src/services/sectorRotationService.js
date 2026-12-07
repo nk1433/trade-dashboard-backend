@@ -4,7 +4,6 @@ import moment from 'moment';
 import universe from '../index/universe.json' with { type: 'json' };
 import dbWrapper from '../utils/dbWrapper.js';
 import SectorHistoryCache from '../schema/Mongo/sectorHistoryCache.js';
-import { getLatestQuotesSnapshot } from './wormService.js';
 
 export const BENCHMARKS = [
   { id: 'NIFTY_50', label: 'Nifty 50', instrumentKey: 'NSE_INDEX|Nifty 50' },
@@ -176,103 +175,55 @@ const buildHistoryCache = async () => {
 const ensureHistoryCache = async (forceRefresh = false) => {
   const todayIst = getIstDateStr();
 
-  if (!forceRefresh && memoryCache && memoryCache.date === todayIst && memoryCache.dates?.length > 0) {
-    return memoryCache;
+  if (!forceRefresh && memoryCache && memoryCache.dates?.length > 0) {
+    // If memoryCache is from an older day and not currently building, trigger a non-blocking background refresh
+    if (memoryCache.date !== todayIst && !buildPromise) {
+      buildPromise = buildHistoryCache().finally(() => {
+        buildPromise = null;
+      });
+    }
+    return { cache: memoryCache, building: Boolean(buildPromise) };
   }
 
   if (!forceRefresh && isMongoConnected()) {
     try {
-      const doc = await SectorHistoryCache.findOne({ date: todayIst }).lean().exec();
+      // Load latest available static cache immediately (today's or most recent EOD, just like MM)
+      const doc = await SectorHistoryCache.findOne().sort({ date: -1 }).lean().exec();
       if (doc && Array.isArray(doc.dates) && doc.dates.length > 0) {
         memoryCache = {
           date: doc.date,
           dates: doc.dates,
           benchmarkCloses: doc.benchmarkCloses || {},
           stockCloses: doc.stockCloses || {},
-          builtAt: Date.now(),
+          builtAt: doc.updatedAt ? new Date(doc.updatedAt).getTime() : Date.now(),
         };
-        return memoryCache;
+        if (doc.date !== todayIst && !buildPromise) {
+          buildPromise = buildHistoryCache().finally(() => {
+            buildPromise = null;
+          });
+        }
+        return { cache: memoryCache, building: Boolean(buildPromise) };
       }
     } catch (err) {
       console.warn('[SectorRotation] Failed reading cache from Mongo:', err.message);
     }
   }
 
+  // Kick off background sync instead of blocking the HTTP request
   if (!buildPromise) {
     buildPromise = buildHistoryCache().finally(() => {
       buildPromise = null;
     });
   }
-  return buildPromise;
+  return { cache: memoryCache, building: true };
 };
 
-const overlayLiveIntraday = async (cache) => {
-  const todayIst = getIstDateStr();
-  const quotesMap = getLatestQuotesSnapshot();
-  const hasLiveQuotes = quotesMap && Object.keys(quotesMap).length > 0;
-
-  // Clone top-level structures cleanly so cached baseline isn't mutated in place
-  let dates = [...cache.dates];
-  const benchmarkCloses = {};
-  for (const [k, arr] of Object.entries(cache.benchmarkCloses)) {
-    benchmarkCloses[k] = [...arr];
-  }
-  const stockCloses = {};
-  for (const [k, arr] of Object.entries(cache.stockCloses)) {
-    stockCloses[k] = [...arr];
-  }
-
-  if (!hasLiveQuotes || dates.length === 0) {
-    return { dates, benchmarkCloses, stockCloses };
-  }
-
-  const lastDate = dates[dates.length - 1];
-  const appendToday = lastDate !== todayIst;
-  if (appendToday) {
-    dates.push(todayIst);
-    for (const key of Object.keys(benchmarkCloses)) {
-      const arr = benchmarkCloses[key];
-      arr.push(arr[arr.length - 1]);
-    }
-    for (const key of Object.keys(stockCloses)) {
-      const arr = stockCloses[key];
-      arr.push(arr[arr.length - 1]);
-    }
-  }
-
-  const lastIdx = dates.length - 1;
-  for (const [ik, q] of Object.entries(quotesMap)) {
-    const ltp = Number(q?.ltp);
-    if (ltp > 0 && stockCloses[ik]) {
-      stockCloses[ik][lastIdx] = ltp;
-    }
-  }
-
-  // Also fetch live benchmark LTPs if token exists so RS benchmark stays in sync intraday
-  try {
-    const token = process.env.UPSTOXS_ANALYTICS_TOKEN || (await dbWrapper.getTokenFromDB());
-    if (token) {
-      const keysParam = BENCHMARKS.map((b) => encodeURIComponent(b.instrumentKey)).join(',');
-      const url = `https://api.upstox.com/v2/market-quote/ltp?instrument_key=${keysParam}`;
-      const res = await axios.get(url, {
-        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
-        timeout: 8000,
-      });
-      const data = res.data?.data || {};
-      for (const b of BENCHMARKS) {
-        const colonKey = b.instrumentKey.replace('|', ':');
-        const entry = data[colonKey] || data[b.instrumentKey];
-        const ltp = Number(entry?.last_price);
-        if (ltp > 0 && benchmarkCloses[b.id]) {
-          benchmarkCloses[b.id][lastIdx] = ltp;
-        }
-      }
-    }
-  } catch {
-    // Ignore live index quote errors outside market hours
-  }
-
-  return { dates, benchmarkCloses, stockCloses };
+export const syncSectorHistoryCache = async () => {
+  if (buildPromise) return buildPromise;
+  buildPromise = buildHistoryCache().finally(() => {
+    buildPromise = null;
+  });
+  return buildPromise;
 };
 
 export const getSectorLeadersData = async ({
@@ -281,14 +232,29 @@ export const getSectorLeadersData = async ({
   timeframe = '1M',
   refresh = false,
 } = {}) => {
-  const baseCache = await ensureHistoryCache(refresh);
-  const { dates, benchmarkCloses, stockCloses } = await overlayLiveIntraday(baseCache);
+  const { cache: baseCache, building } = await ensureHistoryCache(refresh);
 
   const selectedBench = BENCHMARKS.find((b) => b.id === benchmark) || BENCHMARKS[2];
+
+  if (!baseCache || !baseCache.dates || baseCache.dates.length < 2) {
+    return {
+      building,
+      groupBy,
+      benchmark: selectedBench,
+      benchmarks: BENCHMARKS,
+      timeframe,
+      dates: [],
+      benchmarkSeries: [],
+      groups: [],
+    };
+  }
+
+  const { dates, benchmarkCloses, stockCloses } = baseCache;
   const benchArrAll = benchmarkCloses[selectedBench.id] || benchmarkCloses.NIFTY_500 || [];
 
   if (dates.length < 2 || benchArrAll.length < 2) {
     return {
+      building,
       groupBy,
       benchmark: selectedBench,
       benchmarks: BENCHMARKS,
@@ -477,6 +443,8 @@ export const getSectorLeadersData = async ({
   groups.sort((a, b) => b.currentRs - a.currentRs);
 
   return {
+    building,
+    cacheDate: baseCache.date,
     groupBy,
     benchmark: selectedBench,
     benchmarks: BENCHMARKS,
