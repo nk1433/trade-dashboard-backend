@@ -299,4 +299,67 @@ router.post('/api/sector-leaders/sync', verifyToken, async (req, res) => {
   }
 });
 
+const fetchUpstoxCandlesWithRetry = async (url, retries = 2) => {
+  let token = process.env.UPSTOXS_ANALYTICS_TOKEN;
+  if (!token) {
+    try {
+      token = await dbWrapper.getTokenFromDB();
+    } catch {
+      token = null;
+    }
+  }
+  const headers = {
+    Accept: 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const response = await axios.get(url, { headers, timeout: 15000 });
+      return response.data;
+    } catch (err) {
+      const status = err?.response?.status;
+      if (status === 401 && headers.Authorization) {
+        delete headers.Authorization;
+        continue;
+      }
+      if (status === 429 && attempt < retries) {
+        await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+};
+
+router.get('/api/candles/historical', verifyToken, async (req, res) => {
+  try {
+    const { instrumentKey, category, value, fromDate, toDate } = req.query;
+    if (!instrumentKey || !category || !value || !fromDate || !toDate) {
+      return res.status(400).json({ status: 'error', error: 'Missing required candle parameters' });
+    }
+    const url = `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(instrumentKey)}/${category}/${value}/${toDate}/${fromDate}`;
+    const data = await fetchUpstoxCandlesWithRetry(url);
+    res.json(data);
+  } catch (error) {
+    const status = error?.response?.status || 500;
+    res.status(status).json(error?.response?.data || { status: 'error', error: 'Failed to fetch historical candles' });
+  }
+});
+
+router.get('/api/candles/intraday', verifyToken, async (req, res) => {
+  try {
+    const { instrumentKey, category, value } = req.query;
+    if (!instrumentKey || !category || !value) {
+      return res.status(400).json({ status: 'error', error: 'Missing required candle parameters' });
+    }
+    const url = `https://api.upstox.com/v3/historical-candle/intraday/${encodeURIComponent(instrumentKey)}/${category}/${value}`;
+    const data = await fetchUpstoxCandlesWithRetry(url);
+    res.json(data);
+  } catch (error) {
+    const status = error?.response?.status || 500;
+    res.status(status).json(error?.response?.data || { status: 'error', error: 'Failed to fetch intraday candles' });
+  }
+});
+
 export default router;
