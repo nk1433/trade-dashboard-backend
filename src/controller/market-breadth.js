@@ -332,14 +332,62 @@ const fetchUpstoxCandlesWithRetry = async (url, retries = 2) => {
   }
 };
 
+// In-memory candle cache & in-flight deduplication to avoid Upstox 429 rate limits
+const CANDLE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const historicalCandleCache = new Map(); // key -> { dateStr, fetchedAt, candles }
+const inFlightCandleRequests = new Map();
+
+const getIstToday = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+
 router.get('/api/candles/historical', verifyToken, async (req, res) => {
   try {
     const { instrumentKey, category, value, fromDate, toDate } = req.query;
     if (!instrumentKey || !category || !value || !fromDate || !toDate) {
       return res.status(400).json({ status: 'error', error: 'Missing required candle parameters' });
     }
+
+    const isDwm = ['days', 'weeks', 'months'].includes(category);
+    const todayStr = getIstToday();
+
+    if (isDwm) {
+      const cacheKey = `${instrumentKey}|${category}|${value}`;
+      const cached = historicalCandleCache.get(cacheKey);
+      const isFresh = cached && cached.dateStr === todayStr && (Date.now() - cached.fetchedAt) < CANDLE_CACHE_TTL_MS;
+
+      let allCandles = isFresh ? cached.candles : null;
+
+      if (!allCandles) {
+        if (!inFlightCandleRequests.has(cacheKey)) {
+          const wideStart = moment(todayStr).subtract(6, 'years').format('YYYY-MM-DD');
+          const url = `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(instrumentKey)}/${category}/${value}/${todayStr}/${wideStart}`;
+          const p = fetchUpstoxCandlesWithRetry(url, 1)
+            .then((data) => {
+              const candles = data?.data?.candles || [];
+              historicalCandleCache.set(cacheKey, {
+                dateStr: todayStr,
+                fetchedAt: Date.now(),
+                candles,
+              });
+              return candles;
+            })
+            .finally(() => {
+              inFlightCandleRequests.delete(cacheKey);
+            });
+          inFlightCandleRequests.set(cacheKey, p);
+        }
+        allCandles = await inFlightCandleRequests.get(cacheKey);
+      }
+
+      const filtered = allCandles.filter((c) => {
+        const d = String(c[0]).split('T')[0];
+        return d >= fromDate && d <= toDate;
+      });
+
+      return res.json({ status: 'success', data: { candles: filtered } });
+    }
+
     const url = `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(instrumentKey)}/${category}/${value}/${toDate}/${fromDate}`;
-    const data = await fetchUpstoxCandlesWithRetry(url);
+    const data = await fetchUpstoxCandlesWithRetry(url, 1);
     res.json(data);
   } catch (error) {
     const status = error?.response?.status || 500;
