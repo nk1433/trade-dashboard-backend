@@ -276,10 +276,13 @@ const genProcessSLTBScan = () => {
         if (!statsData) return;
 
         const { minVolume3d, trendIntensity, closePrev1, closePrev2, avgClose200d } = statsData;
-        const currentClose = ohlc.close;
-        const currentOpen = ohlc.open;
-        const currentHigh = ohlc.high;
-        const currentLow = ohlc.low;
+        const currentClose = Number(ohlc.close) || 0;
+        const currentOpen = Number(ohlc.open) || 0;
+        const currentHigh = Number(ohlc.high) || 0;
+        const currentLow = Number(ohlc.low) || 0;
+        const currentVol = Number(ohlc.vol) || 0;
+
+        if (currentVol <= 0 || currentClose <= 0 || currentOpen <= 0) return;
 
         // Bullish SLTB Conditions
         const isBullishCondition1 = minVolume3d > 100000 &&

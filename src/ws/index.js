@@ -126,7 +126,9 @@ export const connectWsUpstoxs = async (retryCount = 0) => {
           updateWormQuoteFromWs(symbol, ohlcDay, liveLtp, liveCp);
         }
 
-        if (!ohlcDay) continue;
+        // Only evaluate intraday breakout/breakdown scans during regular NSE market hours (09:15 - 15:30 IST).
+        // Pre-market (09:00 - 09:14) sends IEP / previous-close OHLC ticks that cause false scan triggers.
+        if (!isNseMarketOpenIst() || !ohlcDay) continue;
 
         processNewHighScan(symbol, ohlcDay, parsed.currentTs);
         process4PercentBOScan(symbol, ohlcDay, parsed.currentTs);
