@@ -138,7 +138,7 @@ export const connectWsUpstoxs = async (retryCount = 0) => {
         if (!isNseMarketOpenIst() || !ohlcDay || (lttMs > 0 && lttMs < getTodayNseOpenMs())) continue;
 
         processNewHighScan(symbol, ohlcDay, parsed.currentTs);
-        process4PercentBOScan(symbol, ohlcDay, parsed.currentTs);
+        process4PercentBOScan(symbol, ohlcDay, parsed.currentTs, liveCp);
         processBollarBOScan(symbol, ohlcDay, parsed.currentTs);
         processSLTBScan(symbol, ohlcDay, parsed.currentTs);
         processBullishReversalScan(symbol, ohlcDay, parsed.currentTs);

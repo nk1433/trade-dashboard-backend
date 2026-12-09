@@ -206,7 +206,7 @@ const genProcess4PercentBOScan = () => {
     let currentDayStr = null;
     let processedSymbols = new Set();
 
-    return async (symbol, ohlc, currentTs) => {
+    return async (symbol, ohlc, currentTs, liveCp = 0) => {
         const tsDate = new Date(Number(currentTs));
         const dayStr = tsDate.toISOString().slice(0, 10);
         if (currentDayStr !== dayStr) {
@@ -222,7 +222,7 @@ const genProcess4PercentBOScan = () => {
         const statsData = stats[symbol];
         if (!statsData) return;
 
-        const prevClose = statsData.lastPrice;
+        const prevClose = Number(liveCp) > 0 ? Number(liveCp) : statsData.lastPrice;
         const prevVolume = statsData.prevDayVolume;
         if (!prevClose) return;
 
