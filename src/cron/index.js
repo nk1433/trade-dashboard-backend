@@ -15,6 +15,15 @@ const isNseIntradayWindowIst = () => {
 };
 
 const setupCronJobs = () => {
+    const isHostedOrExplicit =
+        process.env.ENABLE_CRON_JOBS === 'true' ||
+        process.env.NODE_ENV === 'production';
+
+    if (!isHostedOrExplicit) {
+        console.log('ℹ️ Cron & startup syncs disabled in local dev (handled by hosted backend). Set ENABLE_CRON_JOBS=true to enable locally.');
+        return;
+    }
+
     // Schedule task to run at 8:00 AM on weekdays (Monday to Friday)
     cron.schedule('0 8 * * 1-6', async () => {
         console.log('⏰ Running 52-week stats sync cron job...');
