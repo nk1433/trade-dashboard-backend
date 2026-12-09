@@ -22,6 +22,11 @@ const isNseMarketOpenIst = () => {
   return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 30;
 };
 
+const getTodayNseOpenMs = () => {
+  const todayIst = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+  return new Date(`${todayIst}T09:15:00+05:30`).getTime();
+};
+
 export const connectWsUpstoxs = async (retryCount = 0) => {
   const token = process.env.UPSTOXS_ANALYTICS_TOKEN;
   const defaultClient = UpstoxClient.ApiClient.instance;
@@ -126,9 +131,11 @@ export const connectWsUpstoxs = async (retryCount = 0) => {
           updateWormQuoteFromWs(symbol, ohlcDay, liveLtp, liveCp);
         }
 
-        // Only evaluate intraday breakout/breakdown scans during regular NSE market hours (09:15 - 15:30 IST).
-        // Pre-market (09:00 - 09:14) sends IEP / previous-close OHLC ticks that cause false scan triggers.
-        if (!isNseMarketOpenIst() || !ohlcDay) continue;
+        // Only evaluate intraday breakout/breakdown scans during regular NSE hours (09:15 - 15:30 IST)
+        // and only when ltpc.ltt confirms a real trade happened at/after today's 09:15 IST open
+        // (ohlc.ts is midnight 00:00 IST of today even when ltt is still yesterday's close).
+        const lttMs = Number(ltpc?.ltt) || 0;
+        if (!isNseMarketOpenIst() || !ohlcDay || (lttMs > 0 && lttMs < getTodayNseOpenMs())) continue;
 
         processNewHighScan(symbol, ohlcDay, parsed.currentTs);
         process4PercentBOScan(symbol, ohlcDay, parsed.currentTs);
