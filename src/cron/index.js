@@ -73,32 +73,34 @@ const setupCronJobs = () => {
         timezone: "Asia/Kolkata"
     });
 
-    // Post-market EOD Market Breadth & Sector History sync at 3:45 PM IST (Mon-Fri)
+    // Post-market EOD Stats, Market Breadth & Sector History sync at 3:45 PM IST (Mon-Fri)
     cron.schedule('45 15 * * 1-5', async () => {
-        console.log('⏰ Running post-market EOD Market Breadth sync...');
+        console.log('⏰ Running post-market EOD Stats & Market Breadth sync...');
         try {
+            await sync52WeekStats();
             await sync52WeekMarketBreadth();
             await syncSectorHistoryCache();
-            console.log('✅ Post-market EOD Market Breadth sync completed.');
+            console.log('✅ Post-market EOD Stats & Market Breadth sync completed.');
         } catch (error) {
-            console.error('❌ Error in post-market EOD Market Breadth sync:', error);
+            console.error('❌ Error in post-market EOD sync:', error);
         }
     }, {
         scheduled: true,
         timezone: "Asia/Kolkata"
     });
 
-    // Startup catch-up sync (in case backend started after 8:30 AM and missed prior EOD / today's intraday)
+    // Startup catch-up sync (in case backend started after 8:00/8:30 AM and missed prior EOD / today's intraday)
     setTimeout(async () => {
         try {
+            await sync52WeekStats();
             await sync52WeekMarketBreadth();
             if (isNseIntradayWindowIst()) {
                 await syncIntradayMarketBreadth();
             }
         } catch (error) {
-            console.error('❌ Error in startup Market Breadth catch-up sync:', error);
+            console.error('❌ Error in startup Stats & Market Breadth catch-up sync:', error);
         }
-    }, 10000);
+    }, 5000);
 
     console.log('✅ Cron jobs scheduled: 52-week stats (8:00 AM), MM & Sector (8:30 AM), Intraday MM (every 15m 9:20-15:35), EOD MM (15:45), Token (9:00/10/15 AM).');
 };

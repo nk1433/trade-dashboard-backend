@@ -163,6 +163,11 @@ let statsCache = null;
 let cacheDateStr = null;
 let isFetching = false;
 
+export const invalidateStatsCache = () => {
+    statsCache = null;
+    cacheDateStr = null;
+};
+
 const get52WeekStatsMap = async () => {
     const todayStr = new Date().toISOString().slice(0, 10);
     if (statsCache && cacheDateStr === todayStr) return statsCache;
