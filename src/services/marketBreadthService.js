@@ -2,6 +2,10 @@ import axios from "axios";
 import moment from "moment";
 import { calculatePctChange5Days, calculatePriceDiff5Days, calculatePctChangeNDays, calculateMovingAverageNDays, calculateMinLow5DaysMap, calculateMinVolume3DaysMap } from "../utils/index.js";
 import dbWrapper from '../utils/dbWrapper.js';
+import { getLatestQuotesSnapshot, hydrateWormQuotesFromUpstox } from './wormService.js';
+
+const intradayHistCache = new Map(); // instrumentKey -> { histEndDate, candles }
+let intradaySyncPromise = null;
 
 const toDateStr = (d) => (d instanceof Date ? d.toISOString().split("T")[0] : String(d).split("T")[0]);
 
@@ -513,17 +517,24 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
  *  4. Extract all metrics for today's date — fully accurate, no carry-forward needed
  */
 export const syncIntradayMarketBreadth = async () => {
+    if (intradaySyncPromise) return intradaySyncPromise;
+
+    intradaySyncPromise = (async () => {
     const stocks = await dbWrapper.getUniverse();
 
     if (!Array.isArray(stocks) || stocks.length === 0) {
         throw new Error("Invalid or empty stocks input");
     }
 
-    console.log(`[Intraday Sync] Starting for ${stocks.length} stocks (historical + intraday)...`);
+    console.log(`[Intraday Sync] Starting for ${stocks.length} stocks...`);
 
-    const todayStr      = moment().format("YYYY-MM-DD");
-    const histEndDate   = moment().subtract(1, "days").format("YYYY-MM-DD"); // yesterday
-    const histStartDate = moment().subtract(200, "days").format("YYYY-MM-DD"); // 200 days back for all lookbacks
+    const todayStr      = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const histEndDate   = moment(todayStr).subtract(1, "days").format("YYYY-MM-DD"); // yesterday
+    const histStartDate = moment(todayStr).subtract(200, "days").format("YYYY-MM-DD"); // 200 days back for all lookbacks
+
+    // Fetch today's live OHLCV in ~4 batch REST calls (450/batch) instead of 1,450 individual /intraday calls
+    await hydrateWormQuotesFromUpstox(true).catch(() => {});
+    const liveQuotesMap = getLatestQuotesSnapshot() || {};
 
     // Fetch 52WL map for up80Pct52WL metric
     const all52WStats = await dbWrapper.getAllInstrument52WeekStats();
@@ -542,78 +553,76 @@ export const syncIntradayMarketBreadth = async () => {
     // dateMap accumulates today's stats across all stocks (same structure as sync52WeekMarketBreadth)
     const dateMap = new Map();
 
-    const batchSize   = 3;
+    const batchSize   = 5;
     const totalBatches = Math.ceil(stocks.length / batchSize);
 
     for (let batchIndex = 0; batchIndex < totalBatches; batchIndex++) {
         const batch = stocks.slice(batchIndex * batchSize, (batchIndex + 1) * batchSize);
+        let fetchedFromNetwork = false;
 
         await Promise.all(batch.map(async (instrument) => {
             try {
+                const quote = liveQuotesMap[instrument.instrument_key];
+                if (!quote || !(Number(quote.ltp) > 0) || !(Number(quote.vol) > 0)) return;
+
                 let instrumentKeyEncoded = encodeURIComponent(instrument.instrument_key);
+                const buildHistUrl = (key) => `https://api.upstox.com/v3/historical-candle/${key}/days/1/${histEndDate}/${histStartDate}`;
 
-                const buildHistUrl     = (key) => `https://api.upstox.com/v3/historical-candle/${key}/days/1/${histEndDate}/${histStartDate}`;
-                const buildIntradayUrl = (key) => `https://api.upstox.com/v2/historical-candle/intraday/${key}/30minute`;
+                const cachedHist = intradayHistCache.get(instrument.instrument_key);
+                let histCandles = (cachedHist && cachedHist.histEndDate === histEndDate) ? cachedHist.candles : null;
 
-                // ── Helper: auto-heal stale instrument key on 400 ──────────────────────────
-                const autoHeal = async () => {
-                    const analyticsToken = process.env.UPSTOXS_ANALYTICS_TOKEN;
-                    if (!analyticsToken) {
-                        console.error(`[Intraday Sync] No UPSTOXS_ANALYTICS_TOKEN — cannot auto-heal ${instrument.tradingsymbol}`);
-                        return false;
-                    }
-                    const searchUrl = `https://api.upstox.com/v2/instruments/search?query=${encodeURIComponent(instrument.tradingsymbol)}&page_number=1&records=20&exchanges=NSE&segments=EQ`;
-                    const searchRes = await axios.get(searchUrl, {
-                        headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${analyticsToken}` }
-                    });
-                    const exactMatch = (searchRes.data?.data || []).find(item =>
-                        item.trading_symbol === instrument.tradingsymbol && item.segment === 'NSE_EQ'
-                    );
-                    if (!exactMatch?.instrument_key) {
-                        console.error(`[Intraday Sync] No NSE_EQ match for ${instrument.tradingsymbol}`);
-                        return false;
-                    }
-                    console.log(`[Intraday Sync] Auto-heal: ${instrument.tradingsymbol} → ${exactMatch.instrument_key}`);
-                    const updates = { instrument_key: exactMatch.instrument_key };
-                    if (exactMatch.tick_size) updates.tick_size = exactMatch.tick_size;
-                    await dbWrapper.updateInstrumentDetails(instrument.tradingsymbol, updates);
-                    instrumentKeyEncoded = encodeURIComponent(exactMatch.instrument_key);
-                    return true;
-                };
-
-                // ── Fetch with auto-heal ───────────────────────────────────────────────────
-                const fetchWithHeal = async (urlBuilder) => {
-                    try {
-                        return await axios.get(urlBuilder(instrumentKeyEncoded), { headers: { Accept: "application/json" } });
-                    } catch (e) {
-                        if (e.response?.status === 400) {
-                            console.warn(`[Intraday Sync] 400 for ${instrument.tradingsymbol} — attempting auto-heal...`);
-                            const healed = await autoHeal();
-                            if (!healed) return null;
-                            return await axios.get(urlBuilder(instrumentKeyEncoded), { headers: { Accept: "application/json" } });
+                if (!histCandles) {
+                    fetchedFromNetwork = true;
+                    const fetchHistWithRetry = async (retries = 3) => {
+                        for (let attempt = 0; attempt <= retries; attempt++) {
+                            try {
+                                return await axios.get(buildHistUrl(instrumentKeyEncoded), {
+                                    headers: { Accept: "application/json" },
+                                    timeout: 15000,
+                                });
+                            } catch (e) {
+                                const status = e.response?.status;
+                                if (status === 429 && attempt < retries) {
+                                    await new Promise((r) => setTimeout(r, 1000 * Math.pow(2, attempt)));
+                                    continue;
+                                }
+                                if (status === 400) {
+                                    const analyticsToken = process.env.UPSTOXS_ANALYTICS_TOKEN;
+                                    if (!analyticsToken) return null;
+                                    const searchUrl = `https://api.upstox.com/v2/instruments/search?query=${encodeURIComponent(instrument.tradingsymbol)}&page_number=1&records=20&exchanges=NSE&segments=EQ`;
+                                    const searchRes = await axios.get(searchUrl, {
+                                        headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${analyticsToken}` }
+                                    });
+                                    const exactMatch = (searchRes.data?.data || []).find(item =>
+                                        item.trading_symbol === instrument.tradingsymbol && item.segment === 'NSE_EQ'
+                                    );
+                                    if (!exactMatch?.instrument_key) return null;
+                                    const updates = { instrument_key: exactMatch.instrument_key };
+                                    if (exactMatch.tick_size) updates.tick_size = exactMatch.tick_size;
+                                    await dbWrapper.updateInstrumentDetails(instrument.tradingsymbol, updates);
+                                    instrumentKeyEncoded = encodeURIComponent(exactMatch.instrument_key);
+                                    continue;
+                                }
+                                console.error(`[Intraday Sync] Fetch error for ${instrument.tradingsymbol}:`, e.message);
+                                return null;
+                            }
                         }
-                        console.error(`[Intraday Sync] Fetch error for ${instrument.tradingsymbol}:`, e.message);
                         return null;
+                    };
+
+                    const histRes = await fetchHistWithRetry();
+                    histCandles = histRes?.data?.data?.candles || [];
+                    if (histCandles.length > 0) {
+                        intradayHistCache.set(instrument.instrument_key, { histEndDate, candles: histCandles });
                     }
-                };
+                }
 
-                // 1. Both calls in parallel (historical key healing is shared via instrumentKeyEncoded)
-                const [histRes, intradayRes] = await Promise.all([
-                    fetchWithHeal(buildHistUrl),
-                    fetchWithHeal(buildIntradayUrl),
-                ]);
-
-                const histCandles     = histRes?.data?.data?.candles     || [];
-                const intradayCandles = intradayRes?.data?.data?.candles || [];
-
-                if (intradayCandles.length === 0) return; // No intraday data for today
-
-                // 2. Synthesize today's daily OHLCV from 30-min bars (arrive DESCENDING)
-                const todayOpen   = intradayCandles[intradayCandles.length - 1][1]; // earliest bar's open
-                const todayHigh   = Math.max(...intradayCandles.map(c => c[2]));
-                const todayLow    = Math.min(...intradayCandles.map(c => c[3]));
-                const todayClose  = intradayCandles[0][4];                          // latest bar's close
-                const todayVolume = intradayCandles.reduce((sum, c) => sum + c[5], 0);
+                // Synthesize today's daily OHLCV from batch live quote
+                const todayOpen   = Number(quote.open) || Number(quote.ltp);
+                const todayHigh   = Number(quote.high) || Number(quote.ltp);
+                const todayLow    = Number(quote.low)  || Number(quote.ltp);
+                const todayClose  = Number(quote.ltp);
+                const todayVolume = Number(quote.vol);
 
                 const syntheticCandle = [`${todayStr}T00:00:00+05:30`, todayOpen, todayHigh, todayLow, todayClose, todayVolume, 0];
 
@@ -748,7 +757,9 @@ export const syncIntradayMarketBreadth = async () => {
             }
         }));
 
-        await new Promise(resolve => setTimeout(resolve, 500));
+        if (fetchedFromNetwork) {
+            await new Promise(resolve => setTimeout(resolve, 150));
+        }
 
         if ((batchIndex + 1) % 20 === 0) {
             console.log(`[Intraday Sync] Batch ${batchIndex + 1}/${totalBatches} done`);
@@ -850,5 +861,10 @@ export const syncIntradayMarketBreadth = async () => {
         message: `Intraday market breadth synced for ${todayStr}.`,
         stats: { total: stats.total, up: stats.upCount, down: stats.downCount },
     };
+    })().finally(() => {
+        intradaySyncPromise = null;
+    });
+
+    return intradaySyncPromise;
 };
 
