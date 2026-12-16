@@ -1,6 +1,7 @@
 import axios from 'axios';
 import dbWrapper from '../utils/dbWrapper.js';
 import universe from '../index/universe.json' with { type: 'json' };
+import { fetchWithAnalyticsToken, getPrimaryAnalyticsToken } from '../utils/analyticsTokenHelper.js';
 
 const MAX_POINTS_PER_DAY = 1500;
 const SAMPLE_INTERVAL_MS = 15000;
@@ -188,7 +189,7 @@ export const hydrateWormQuotesFromUpstox = async (force = false) => {
 
   hydratePromise = (async () => {
     try {
-      const token = process.env.UPSTOXS_ANALYTICS_TOKEN || (await dbWrapper.getTokenFromDB());
+      const token = await getPrimaryAnalyticsToken();
       if (!token) {
         console.warn('[WormService] No Upstox token available for REST quote hydration.');
         return;
@@ -199,9 +200,10 @@ export const hydrateWormQuotesFromUpstox = async (force = false) => {
       for (let i = 0; i < uniqueUniverseKeys.length; i += batchSize) {
         const chunk = uniqueUniverseKeys.slice(i, i + batchSize);
         const url = `https://api.upstox.com/v2/market-quote/quotes?instrument_key=${encodeURIComponent(chunk.join(','))}`;
-        const resp = await axios.get(url, {
-          headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+        const resp = await fetchWithAnalyticsToken(url, {
+          requireAuth: true,
           timeout: 15000,
+          retries: 2,
         });
 
         const data = resp.data?.data || {};

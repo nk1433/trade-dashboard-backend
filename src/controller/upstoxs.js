@@ -6,6 +6,7 @@ import { intiateAccessTokenReq } from "../ws/utils.js";
 import dbWrapper from "../utils/dbWrapper.js";
 import verifyToken from "../middleware/authMiddleware.js";
 import { parseSandboxToken, resolveSandboxToken, maskToken } from "../utils/sandboxTokenHelper.js";
+import { parseAnalyticsToken, getAnalyticsTokensStatus, invalidateAnalyticsTokenCache } from "../utils/analyticsTokenHelper.js";
 
 const upstoxs = express.Router();
 
@@ -286,6 +287,63 @@ upstoxs.delete("/upstoxs/sandbox-token", verifyToken, async (req, res) => {
         maskedToken: resolved.maskedToken,
       },
     });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+upstoxs.get("/upstoxs/analytics-tokens", verifyToken, async (req, res) => {
+  try {
+    const status = await getAnalyticsTokensStatus();
+    res.status(200).json({ success: true, data: status });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+upstoxs.put("/upstoxs/analytics-tokens/:slot", verifyToken, async (req, res) => {
+  try {
+    const slot = Number(req.params.slot);
+    if (slot !== 1 && slot !== 2) {
+      return res.status(400).json({ success: false, error: "Slot must be 1 or 2" });
+    }
+
+    const parsed = parseAnalyticsToken(req.body?.accessToken);
+    if (!parsed.valid) {
+      return res.status(400).json({ success: false, error: parsed.error });
+    }
+    if (parsed.isExpired) {
+      return res.status(400).json({
+        success: false,
+        error: `Analytics token expired on ${parsed.expiresAt.toISOString()}. Generate a new token from Upstox Apps / Developer Console.`,
+      });
+    }
+
+    await dbWrapper.upsertAnalyticsToken(slot, {
+      accessToken: parsed.token,
+      upstoxUserId: parsed.upstoxUserId,
+      issuedAt: parsed.issuedAt,
+      expiresAt: parsed.expiresAt,
+    });
+    invalidateAnalyticsTokenCache(slot);
+
+    const status = await getAnalyticsTokensStatus();
+    res.status(200).json({ success: true, data: status });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+upstoxs.delete("/upstoxs/analytics-tokens/:slot", verifyToken, async (req, res) => {
+  try {
+    const slot = Number(req.params.slot);
+    if (slot !== 1 && slot !== 2) {
+      return res.status(400).json({ success: false, error: "Slot must be 1 or 2" });
+    }
+    await dbWrapper.deleteAnalyticsToken(slot);
+    invalidateAnalyticsTokenCache(slot);
+    const status = await getAnalyticsTokensStatus();
+    res.status(200).json({ success: true, data: status });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }

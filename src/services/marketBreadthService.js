@@ -3,6 +3,7 @@ import moment from "moment";
 import { calculatePctChange5Days, calculatePriceDiff5Days, calculatePctChangeNDays, calculateMovingAverageNDays, calculateMinLow5DaysMap, calculateMinVolume3DaysMap } from "../utils/index.js";
 import dbWrapper from '../utils/dbWrapper.js';
 import { getLatestQuotesSnapshot, hydrateWormQuotesFromUpstox } from './wormService.js';
+import { fetchWithAnalyticsToken, getPrimaryAnalyticsToken } from '../utils/analyticsTokenHelper.js';
 
 const intradayHistCache = new Map(); // instrumentKey -> { histEndDate, candles }
 let intradaySyncPromise = null;
@@ -57,7 +58,7 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
                 try {
                     const keyEnc = encodeURIComponent(probeStock.instrument_key);
                     const probeUrl = `https://api.upstox.com/v3/historical-candle/${keyEnc}/days/1/${todayStr}/${probeStart}`;
-                    const probeRes = await axios.get(probeUrl, { headers: { Accept: "application/json" } });
+                    const probeRes = await fetchWithAnalyticsToken(probeUrl, { retries: 1, timeout: 12000 });
                     const probeCandles = probeRes?.data?.data?.candles || [];
                     if (probeCandles.length > 0) {
                         probedDates = probeCandles.map(c => c[0].split("T")[0]).sort();
@@ -105,16 +106,7 @@ export const sync52WeekMarketBreadth = async (fullSync = false) => {
                     let response;
 
                     try {
-                        try {
-                            response = await axios.get(url, { headers });
-                        } catch (err) {
-                            if (err.response?.status === 429) {
-                                await new Promise(resolve => setTimeout(resolve, 2000));
-                                response = await axios.get(url, { headers });
-                            } else {
-                                throw err;
-                            }
-                        }
+                        response = await fetchWithAnalyticsToken(url, { retries: 2, timeout: 15000 });
                     } catch (error) {
                         if (error.response && error.response.status === 400) {
                             console.warn(`400 Error for ${instrument.tradingsymbol}. Attempting to fetch new instrument key...`);
@@ -573,21 +565,17 @@ export const syncIntradayMarketBreadth = async () => {
 
                 if (!histCandles) {
                     fetchedFromNetwork = true;
-                    const fetchHistWithRetry = async (retries = 3) => {
-                        for (let attempt = 0; attempt <= retries; attempt++) {
+                    const fetchHistWithRetry = async () => {
+                        for (let attempt = 0; attempt < 2; attempt++) {
                             try {
-                                return await axios.get(buildHistUrl(instrumentKeyEncoded), {
-                                    headers: { Accept: "application/json" },
+                                return await fetchWithAnalyticsToken(buildHistUrl(instrumentKeyEncoded), {
+                                    retries: 2,
                                     timeout: 15000,
                                 });
                             } catch (e) {
                                 const status = e.response?.status;
-                                if (status === 429 && attempt < retries) {
-                                    await new Promise((r) => setTimeout(r, 1000 * Math.pow(2, attempt)));
-                                    continue;
-                                }
-                                if (status === 400) {
-                                    const analyticsToken = process.env.UPSTOXS_ANALYTICS_TOKEN;
+                                if (status === 400 && attempt === 0) {
+                                    const analyticsToken = await getPrimaryAnalyticsToken();
                                     if (!analyticsToken) return null;
                                     const searchUrl = `https://api.upstox.com/v2/instruments/search?query=${encodeURIComponent(instrument.tradingsymbol)}&page_number=1&records=20&exchanges=NSE&segments=EQ`;
                                     const searchRes = await axios.get(searchUrl, {

@@ -7,24 +7,14 @@ import {
 import dbWrapper from '../utils/dbWrapper.js';
 import universe from '../index/universe.json' with { type: 'json' };
 import { invalidateStatsCache } from '../utils/scans.js';
+import { fetchWithAnalyticsToken } from '../utils/analyticsTokenHelper.js';
 
 let syncStatsPromise = null;
 
 const getIstDateStr = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
 
-const fetchCandlesWithRetry = async (url, headers, retries = 3) => {
-    for (let attempt = 0; attempt <= retries; attempt++) {
-        try {
-            return await axios.get(url, { headers, timeout: 15000 });
-        } catch (err) {
-            if (err?.response?.status === 429 && attempt < retries) {
-                const waitMs = 1000 * Math.pow(2, attempt);
-                await new Promise((r) => setTimeout(r, waitMs));
-                continue;
-            }
-            throw err;
-        }
-    }
+const fetchCandlesWithRetry = async (url, _headers, retries = 3) => {
+    return await fetchWithAnalyticsToken(url, { retries, timeout: 15000 });
 };
 
 export const sync52WeekStats = async (force = false) => {

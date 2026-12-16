@@ -24,6 +24,8 @@ import AlertSQL from '../schema/RDB/alert.js';
 import AlertMongo from '../schema/Mongo/alert.js';
 import SandboxTokenSQL from '../schema/RDB/sandboxToken.js';
 import SandboxTokenMongo from '../schema/Mongo/sandboxToken.js';
+import AnalyticsTokenSQL from '../schema/RDB/analyticsToken.js';
+import AnalyticsTokenMongo from '../schema/Mongo/analyticsToken.js';
 import WormSnapshotSQL from '../schema/RDB/wormSnapshot.js';
 import WormSnapshotMongo from '../schema/Mongo/wormSnapshot.js';
 import SaInsightSQL from '../schema/RDB/saInsight.js';
@@ -879,6 +881,67 @@ const upsertWormSnapshot = async (date, data) => {
   }
 };
 
+const getAnalyticsTokens = async () => {
+  try {
+    if (USE_MONGO) {
+      return await AnalyticsTokenMongo.find().sort({ slot: 1 }).lean().exec();
+    } else {
+      return await AnalyticsTokenSQL.findAll({ order: [['slot', 'ASC']] });
+    }
+  } catch (error) {
+    console.error('Error in getAnalyticsTokens:', error);
+    return [];
+  }
+};
+
+const upsertAnalyticsToken = async (slot, data) => {
+  try {
+    const slotNum = Number(slot);
+    const payload = {
+      slot: slotNum,
+      accessToken: data.accessToken,
+      upstoxUserId: data.upstoxUserId || null,
+      issuedAt: data.issuedAt || null,
+      expiresAt: data.expiresAt || null,
+    };
+
+    if (USE_MONGO) {
+      return await AnalyticsTokenMongo.findOneAndUpdate(
+        { slot: slotNum },
+        { $set: payload },
+        { upsert: true, new: true }
+      ).lean().exec();
+    } else {
+      const existing = await AnalyticsTokenSQL.findOne({ where: { slot: slotNum } });
+      if (existing) {
+        return await existing.update(payload);
+      }
+      return await AnalyticsTokenSQL.create(payload);
+    }
+  } catch (error) {
+    console.error('Error in upsertAnalyticsToken:', error);
+    throw error;
+  }
+};
+
+const deleteAnalyticsToken = async (slot) => {
+  try {
+    const slotNum = Number(slot);
+    if (USE_MONGO) {
+      return await AnalyticsTokenMongo.findOneAndDelete({ slot: slotNum }).exec();
+    } else {
+      const existing = await AnalyticsTokenSQL.findOne({ where: { slot: slotNum } });
+      if (existing) {
+        return await existing.destroy();
+      }
+      return null;
+    }
+  } catch (error) {
+    console.error('Error in deleteAnalyticsToken:', error);
+    throw error;
+  }
+};
+
 export default {
   upsertInstrument52WeekStats,
   getAllInstrument52WeekStats,
@@ -926,4 +989,7 @@ export default {
   deleteSandboxToken,
   getWormSnapshot,
   upsertWormSnapshot,
+  getAnalyticsTokens,
+  upsertAnalyticsToken,
+  deleteAnalyticsToken,
 };

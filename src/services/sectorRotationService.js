@@ -4,6 +4,7 @@ import moment from 'moment';
 import universe from '../index/universe.json' with { type: 'json' };
 import dbWrapper from '../utils/dbWrapper.js';
 import SectorHistoryCache from '../schema/Mongo/sectorHistoryCache.js';
+import { fetchWithAnalyticsToken } from '../utils/analyticsTokenHelper.js';
 
 export const BENCHMARKS = [
   { id: 'NIFTY_50', label: 'Nifty 50', instrumentKey: 'NSE_INDEX|Nifty 50' },
@@ -28,27 +29,15 @@ const getIstDateStr = (d = new Date()) =>
 
 const isMongoConnected = () => mongoose.connection?.readyState === 1;
 
-const fetchCandlesWithRetry = async (instrumentKey, startDate, endDate, token, retries = 2) => {
+const fetchCandlesWithRetry = async (instrumentKey, startDate, endDate, _token, retries = 3) => {
   const encodedKey = encodeURIComponent(instrumentKey);
   const url = `https://api.upstox.com/v3/historical-candle/${encodedKey}/days/1/${endDate}/${startDate}`;
-  const headers = {
-    Accept: 'application/json',
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-  };
-
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      const res = await axios.get(url, { headers, timeout: 15000 });
-      return res.data?.data?.candles || [];
-    } catch (err) {
-      if (err.response?.status === 429 && attempt < retries) {
-        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
-        continue;
-      }
-      return [];
-    }
+  try {
+    const res = await fetchWithAnalyticsToken(url, { retries, timeout: 15000 });
+    return res.data?.data?.candles || [];
+  } catch {
+    return [];
   }
-  return [];
 };
 
 const buildHistoryCache = async () => {
@@ -121,9 +110,9 @@ const buildHistoryCache = async () => {
     benchmarkCloses[b.id] = alignToDates(benchmarkMaps[b.id]);
   }
 
-  // 2. Batch-fetch stock daily closes
+  // 2. Batch-fetch stock daily closes (stay well under Upstox 500 req/min / Cloudflare limits)
   const stockCloses = {};
-  const batchSize = 15;
+  const batchSize = 5;
   for (let i = 0; i < classifiedStocks.length; i += batchSize) {
     const batch = classifiedStocks.slice(i, i + batchSize);
     await Promise.all(
@@ -143,7 +132,7 @@ const buildHistoryCache = async () => {
       })
     );
     if (i + batchSize < classifiedStocks.length) {
-      await new Promise((r) => setTimeout(r, 80));
+      await new Promise((r) => setTimeout(r, 1000));
     }
   }
 
@@ -172,12 +161,28 @@ const buildHistoryCache = async () => {
   return cache;
 };
 
+const isAfterMarketCloseIst = () => {
+  const ist = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+  const day = ist.getDay();
+  if (day === 0 || day === 6) return false;
+  const mins = ist.getHours() * 60 + ist.getMinutes();
+  return mins >= 15 * 60 + 45;
+};
+
+const isCacheStaleForToday = (cache, todayIst) => {
+  if (!cache || !cache.dates?.length) return true;
+  if (cache.date !== todayIst) return true;
+  const latestCandleDate = cache.dates[cache.dates.length - 1];
+  if (isAfterMarketCloseIst() && latestCandleDate !== todayIst) return true;
+  return false;
+};
+
 const ensureHistoryCache = async (forceRefresh = false) => {
   const todayIst = getIstDateStr();
 
   if (!forceRefresh && memoryCache && memoryCache.dates?.length > 0) {
-    // If memoryCache is from an older day and not currently building, trigger a non-blocking background refresh
-    if (memoryCache.date !== todayIst && !buildPromise) {
+    // If memoryCache is from an older day or missing today's EOD after close, trigger background refresh
+    if (isCacheStaleForToday(memoryCache, todayIst) && !buildPromise) {
       buildPromise = buildHistoryCache().finally(() => {
         buildPromise = null;
       });
@@ -197,7 +202,7 @@ const ensureHistoryCache = async (forceRefresh = false) => {
           stockCloses: doc.stockCloses || {},
           builtAt: doc.updatedAt ? new Date(doc.updatedAt).getTime() : Date.now(),
         };
-        if (doc.date !== todayIst && !buildPromise) {
+        if (isCacheStaleForToday(memoryCache, todayIst) && !buildPromise) {
           buildPromise = buildHistoryCache().finally(() => {
             buildPromise = null;
           });

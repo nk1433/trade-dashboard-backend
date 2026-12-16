@@ -10,6 +10,7 @@ import { sync52WeekMarketBreadth, syncIntradayMarketBreadth } from "../services/
 import { getWormSnapshotData } from "../services/wormService.js";
 import { getSectorLeadersData, syncSectorHistoryCache } from "../services/sectorRotationService.js";
 import verifyToken from "../middleware/authMiddleware.js";
+import { fetchWithAnalyticsToken } from "../utils/analyticsTokenHelper.js";
 
 const router = express.Router();
 
@@ -300,36 +301,8 @@ router.post('/api/sector-leaders/sync', verifyToken, async (req, res) => {
 });
 
 const fetchUpstoxCandlesWithRetry = async (url, retries = 2) => {
-  let token = process.env.UPSTOXS_ANALYTICS_TOKEN;
-  if (!token) {
-    try {
-      token = await dbWrapper.getTokenFromDB();
-    } catch {
-      token = null;
-    }
-  }
-  const headers = {
-    Accept: 'application/json',
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-  };
-
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      const response = await axios.get(url, { headers, timeout: 15000 });
-      return response.data;
-    } catch (err) {
-      const status = err?.response?.status;
-      if (status === 401 && headers.Authorization) {
-        delete headers.Authorization;
-        continue;
-      }
-      if (status === 429 && attempt < retries) {
-        await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
-        continue;
-      }
-      throw err;
-    }
-  }
+  const response = await fetchWithAnalyticsToken(url, { retries, timeout: 15000 });
+  return response.data;
 };
 
 // In-memory candle cache & in-flight deduplication to avoid Upstox 429 rate limits

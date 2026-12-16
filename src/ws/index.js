@@ -5,6 +5,7 @@ import { processNewHighScan, process4PercentBOScan, processBollarBOScan, process
 import dbWrapper from '../utils/dbWrapper.js';
 import { processLiveTickForPaperOrders } from '../services/paperExecutionService.js';
 import { startWormCollector, updateWormQuoteFromWs } from '../services/wormService.js';
+import { getPrimaryAnalyticsToken } from '../utils/analyticsTokenHelper.js';
 
 dotenv.config();
 
@@ -28,7 +29,7 @@ const getTodayNseOpenMs = () => {
 };
 
 export const connectWsUpstoxs = async (retryCount = 0) => {
-  const token = process.env.UPSTOXS_ANALYTICS_TOKEN;
+  const token = await getPrimaryAnalyticsToken();
   const defaultClient = UpstoxClient.ApiClient.instance;
   const OAUTH2 = defaultClient.authentications["OAUTH2"];
 
